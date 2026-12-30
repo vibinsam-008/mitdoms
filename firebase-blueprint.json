@@ -2,45 +2,55 @@
   "entities": {
     "UserAccount": {
       "title": "UserAccount",
-      "description": "User profile and role credentials for Student, RC, EW, or Gatekeeper with duplicate ID prevention",
+      "description": "User profile for Student, RC, EW, Gatekeeper, or Mess Supervisor with duplicate ID prevention",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 64 },
         "uniqueId": { "type": "string", "maxLength": 64 },
-        "role": { "type": "string", "enum": ["STUDENT", "RC", "EW", "GATEKEEPER"] },
+        "role": { "type": "string", "enum": ["STUDENT", "RC", "EW", "GATEKEEPER", "MESS_STAFF"] },
         "name": { "type": "string", "maxLength": 128 },
         "email": { "type": "string", "maxLength": 128 },
         "phone": { "type": "string", "maxLength": 32 },
         "hostelBlock": { "type": "string", "maxLength": 64 },
+        "blockDbName": { "type": "string", "maxLength": 64 },
+        "messName": { "type": "string", "maxLength": 64 },
+        "messDbName": { "type": "string", "maxLength": 64 },
         "roomNumber": { "type": "string", "maxLength": 32 },
-        "branch": { "type": "string", "maxLength": 64 },
+        "branch": { "type": "string", "maxLength": 128 },
         "year": { "type": "string", "maxLength": 16 },
         "parentPhone": { "type": "string", "maxLength": 32 },
+        "gateLocation": { "type": "string", "maxLength": 128 },
+        "designation": { "type": "string", "maxLength": 128 },
         "password": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "uniqueId", "role", "name", "createdAt"]
     },
-    "OutpassRequest": {
-      "title": "OutpassRequest",
-      "description": "Student digital outpass application and cross-device lifecycle tracking",
+    "OutpassEntry": {
+      "title": "OutpassEntry",
+      "description": "Exclusive per-block outpass entry stored in hostel_<block_name>, shared by Student, RC, and Executive Warden portals",
       "type": "object",
       "properties": {
         "outpassId": { "type": "string", "maxLength": 64 },
+        "domsId": { "type": "string", "maxLength": 64 },
         "studentId": { "type": "string", "maxLength": 64 },
         "studentName": { "type": "string", "maxLength": 128 },
         "studentRegNo": { "type": "string", "maxLength": 32 },
+        "branch": { "type": "string", "maxLength": 128 },
         "hostelBlock": { "type": "string", "maxLength": 64 },
+        "blockDbName": { "type": "string", "maxLength": 64 },
+        "messName": { "type": "string", "maxLength": 64 },
+        "messDbName": { "type": "string", "maxLength": 64 },
+        "messPresence": { "type": "string", "enum": ["PRESENT", "ABSENT"] },
         "roomNumber": { "type": "string", "maxLength": 32 },
-        "studentPhone": { "type": "string", "maxLength": 32 },
-        "parentPhone": { "type": "string", "maxLength": 32 },
         "destination": { "type": "string", "maxLength": 256 },
-        "visitAddress": { "type": "string", "maxLength": 512 },
         "purpose": { "type": "string", "maxLength": 512 },
         "proposedDays": { "type": "number" },
         "departureDateTime": { "type": "string", "maxLength": 64 },
         "returnDateTime": { "type": "string", "maxLength": 64 },
+        "qrScanCount": { "type": "number" },
+        "qrValid": { "type": "boolean" },
         "status": {
           "type": "string",
           "enum": [
@@ -53,16 +63,64 @@
             "CANCELLED"
           ]
         },
-        "academicYear": { "type": "string", "maxLength": 32 },
         "verificationToken": { "type": "string", "maxLength": 64 },
+        "academicYear": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["outpassId", "studentId", "destination", "status", "createdAt"]
+      "required": ["outpassId", "studentId", "studentRegNo", "hostelBlock", "status", "createdAt"]
+    },
+    "MessHeadcountEntry": {
+      "title": "MessHeadcountEntry",
+      "description": "Daily mess presence/absence record stored in hostel_<mess_name>, shared by Mess Supervisor and RC portals",
+      "type": "object",
+      "properties": {
+        "entryId": { "type": "string", "maxLength": 128 },
+        "domsId": { "type": "string", "maxLength": 64 },
+        "date": { "type": "string", "maxLength": 16 },
+        "studentRegNo": { "type": "string", "maxLength": 32 },
+        "studentName": { "type": "string", "maxLength": 128 },
+        "branch": { "type": "string", "maxLength": 128 },
+        "hostelBlock": { "type": "string", "maxLength": 64 },
+        "roomNumber": { "type": "string", "maxLength": 32 },
+        "messName": { "type": "string", "maxLength": 64 },
+        "messDbName": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["PRESENT", "ABSENT"] },
+        "breakfast": { "type": "boolean" },
+        "lunch": { "type": "boolean" },
+        "dinner": { "type": "boolean" },
+        "rcApproved": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["OUTPASS", "DAILY_UPDATE", "HOLIDAY_DECLARATION"] },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["entryId", "date", "studentRegNo", "messDbName", "status", "updatedAt"]
+    },
+    "StudentLogEntry": {
+      "title": "StudentLogEntry",
+      "description": "Gatekeeper QR movement log recording exact 1st scan (leaving) and 2nd scan (arriving) timestamps in log_student",
+      "type": "object",
+      "properties": {
+        "domsId": { "type": "string", "maxLength": 64 },
+        "outpassId": { "type": "string", "maxLength": 64 },
+        "blockDbName": { "type": "string", "maxLength": 64 },
+        "hostelBlock": { "type": "string", "maxLength": 64 },
+        "studentRegNo": { "type": "string", "maxLength": 32 },
+        "studentName": { "type": "string", "maxLength": 128 },
+        "branch": { "type": "string", "maxLength": 128 },
+        "roomNumber": { "type": "string", "maxLength": 32 },
+        "scanCount": { "type": "number" },
+        "leavingDateTime": { "type": "string", "maxLength": 64 },
+        "arrivingDateTime": { "type": "string", "maxLength": 64 },
+        "plannedLeavingDateTime": { "type": "string", "maxLength": 64 },
+        "plannedArrivingDateTime": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["LEFT_HOSTEL", "RETURNED_HOSTEL"] },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["domsId", "studentRegNo", "scanCount", "leavingDateTime", "status", "updatedAt"]
     },
     "AuditLogEntry": {
       "title": "AuditLogEntry",
-      "description": "20-year immutable audit trail for institutional compliance",
+      "description": "Append-only institutional audit trail",
       "type": "object",
       "properties": {
         "eventId": { "type": "string", "maxLength": 64 },
@@ -78,21 +136,33 @@
     }
   },
   "firestore": {
+    "/hostel_{blockName}/{domsId}": {
+      "schema": { "$ref": "#/entities/OutpassEntry" },
+      "description": "Database 1: Exclusive per-block outpass database (e.g. hostel_marutham, hostel_thamirabarani) shared by Student, RC, and Executive Warden portals"
+    },
+    "/hostel_mess_{messName}/{entryId}": {
+      "schema": { "$ref": "#/entities/MessHeadcountEntry" },
+      "description": "Database 2: Mess daily headcount and presence/absence database (e.g. hostel_mess_a, hostel_nri_mess) shared by Mess Supervisor and RC portals"
+    },
+    "/log_student/{domsId}": {
+      "schema": { "$ref": "#/entities/StudentLogEntry" },
+      "description": "Database 3: Gatekeeper Student Log Dashboard database recording actual QR 1st scan (leaving) and 2nd scan (arriving) timestamps"
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserAccount" },
-      "description": "User accounts with duplicate prevention by unique ID"
+      "description": "Registered portal users (starts empty; appended only on registration)"
     },
-    "/requests/{outpassId}": {
-      "schema": { "$ref": "#/entities/OutpassRequest" },
-      "description": "Student outpass requests synced across student, RC, EW, and gatekeeper devices"
+    "/students/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Registered student accounts (starts empty)"
     },
-    "/hostel_blocks/{blockId}/requests/{outpassId}": {
-      "schema": { "$ref": "#/entities/OutpassRequest" },
-      "description": "Specialized hostel block partition storing student requests by their specific hostel block"
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Registered RC, EW, Gatekeeper, and Mess Supervisor accounts (starts empty)"
     },
     "/audit_logs/{eventId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },
-      "description": "Permanent audit logs preserved for 20 years"
+      "description": "Append-only institutional audit logs (starts empty)"
     }
   }
 }

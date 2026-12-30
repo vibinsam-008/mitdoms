@@ -119,21 +119,21 @@ export const WelcomeRoleSelector: React.FC<WelcomeRoleSelectorProps> = ({ onSele
       <div className="text-center max-w-3xl mx-auto pt-2 pb-6">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-zinc-300 font-mono mb-4">
           <Database className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Cloud-Synced Firebase Outpass Architecture</span>
+          <span>hostel_&lt;block_name&gt; • hostel_&lt;mess_name&gt; • log_student</span>
         </div>
         <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight">
           Madras Institute of Technology
         </h1>
         <p className="text-sm sm:text-lg text-zinc-400 mt-1 font-medium">
-          Anna University • Hostels Digital Outpass System
+          Anna University • Hostels Digital Outpass, Mess Count & Gate Log System
         </p>
         <p className="text-xs sm:text-sm text-zinc-400 mt-3 max-w-2xl mx-auto">
-          Please select your institutional role to proceed. Each role features dedicated login and registration portals with strict unique ID duplicate prevention and real-time cross-device synchronization.
+          Select your institutional portal. Databases start clean and empty—records are appended strictly as real users register and submit entries.
         </p>
       </div>
 
-      {/* Role Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5 my-4">
+      {/* Role Cards Grid (Balanced 5-Role Layout) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4 my-4">
         {rolesConfig.map((item) => {
           const Icon = item.icon;
           return (
@@ -203,22 +203,22 @@ export const WelcomeRoleSelector: React.FC<WelcomeRoleSelectorProps> = ({ onSele
           <div className="flex items-center justify-center sm:justify-start gap-3 p-3 rounded-lg bg-zinc-900/30 border border-zinc-800/60">
             <Smartphone className="w-5 h-5 text-emerald-400 shrink-0" />
             <div>
-              <p className="text-xs font-semibold text-zinc-200">Cross-Device Seamless Workflow</p>
-              <p className="text-[11px] text-zinc-400">RC reviews on phone while students apply on phone</p>
+              <p className="text-xs font-semibold text-zinc-200 font-mono">hostel_&lt;block_name&gt;</p>
+              <p className="text-[11px] text-zinc-400">Exclusive outpass DB shared by Student, RC & Hostel Office</p>
             </div>
           </div>
           <div className="flex items-center justify-center sm:justify-start gap-3 p-3 rounded-lg bg-zinc-900/30 border border-zinc-800/60">
-            <Lock className="w-5 h-5 text-amber-400 shrink-0" />
+            <Utensils className="w-5 h-5 text-amber-400 shrink-0" />
             <div>
-              <p className="text-xs font-semibold text-zinc-200">Duplicate ID Prevention</p>
-              <p className="text-[11px] text-zinc-400">Strict unique ID collision check on Firestore</p>
+              <p className="text-xs font-semibold text-zinc-200 font-mono">hostel_&lt;mess_name&gt;</p>
+              <p className="text-[11px] text-zinc-400">Daily mess headcount shared by Mess Supervisor & RC</p>
             </div>
           </div>
           <div className="flex items-center justify-center sm:justify-start gap-3 p-3 rounded-lg bg-zinc-900/30 border border-zinc-800/60">
-            <Clock className="w-5 h-5 text-blue-400 shrink-0" />
+            <Lock className="w-5 h-5 text-blue-400 shrink-0" />
             <div>
-              <p className="text-xs font-semibold text-zinc-200">20-Year Institutional Preservation</p>
-              <p className="text-[11px] text-zinc-400">Academic year partitioned & immutable audit trail</p>
+              <p className="text-xs font-semibold text-zinc-200 font-mono">log_student</p>
+              <p className="text-[11px] text-zinc-400">Twice-scannable RC-approved QR timestamps at gate</p>
             </div>
           </div>
         </div>

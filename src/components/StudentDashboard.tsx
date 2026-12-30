@@ -1,26 +1,33 @@
 import React, { useState } from 'react';
-import { UserProfile, OutpassRequest, COMMON_DISEASES } from '../types';
+import {
+  UserProfile,
+  OutpassRequest,
+  COMMON_DISEASES,
+  HOSTEL_MESSES,
+  MessPresenceStatus,
+  getBlockDbName,
+  getMessDbName,
+  getDefaultMessForBlock,
+  isOutpassQrApprovedByRC
+} from '../types';
 import { createOutpass } from '../firebase/dbService';
 import { PrintableOutpassModal } from './PrintableOutpassModal';
-import { 
-  PlusCircle, 
-  Clock, 
-  CheckCircle2, 
-  XCircle, 
-  MapPin, 
-  Calendar, 
-  QrCode, 
-  FileText, 
+import {
+  PlusCircle,
+  Clock,
+  CheckCircle2,
+  XCircle,
+  MapPin,
+  QrCode,
+  FileText,
   AlertCircle,
   Building2,
-  Phone,
-  User,
   ShieldCheck,
   Send,
   X,
-  Activity,
   HeartPulse,
-  Stethoscope
+  Stethoscope,
+  Utensils
 } from 'lucide-react';
 
 interface StudentDashboardProps {
@@ -47,6 +54,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
   const [departureDateTime, setDepartureDateTime] = useState('');
   const [returnDateTime, setReturnDateTime] = useState('');
   const [parentPhone, setParentPhone] = useState(currentUser.parentPhone || '');
+  const [messName, setMessName] = useState(
+    currentUser.messName || getDefaultMessForBlock(currentUser.hostelBlock)
+  );
+  const [messPresence, setMessPresence] = useState<MessPresenceStatus>('ABSENT');
   const [declaration, setDeclaration] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -111,6 +122,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
         studentName: currentUser.name,
         studentRegNo: currentUser.uniqueId,
         hostelBlock: currentUser.hostelBlock || 'Marutham',
+        messName,
+        messPresence,
         roomNumber: currentUser.roomNumber || 'Room',
         branch: currentUser.branch || 'Engineering',
         year: currentUser.year || 'III',
@@ -246,6 +259,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
                 <span>•</span>
                 <span>{currentUser.branch} ({currentUser.year} Year)</span>
               </p>
+              <div className="flex flex-wrap items-center gap-2 mt-2">
+                <span className="px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 font-mono text-[10px]">
+                  Block DB: {currentUser.blockDbName || getBlockDbName(currentUser.hostelBlock)}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-amber-300 font-mono text-[10px]">
+                  Mess DB: {currentUser.messDbName || getMessDbName(currentUser.messName, currentUser.hostelBlock)}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -350,26 +371,32 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
                 )}
 
                 {/* Action button */}
-                <div className="pt-2 flex items-center justify-between border-t border-zinc-800">
-                  <span className="text-[11px] font-mono text-zinc-500">
-                    Applied: {formatDate(req.createdAt)}
-                  </span>
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800">
+                  <div className="text-[11px] font-mono text-zinc-400 flex items-center gap-2">
+                    <span>Mess: <strong className={req.messPresence === 'PRESENT' ? 'text-emerald-400' : 'text-amber-400'}>{req.messPresence || 'ABSENT'}</strong></span>
+                    <span>•</span>
+                    <span>QR Scans: <strong className="text-white">{req.qrScanCount ?? 0}/2</strong></span>
+                  </div>
 
-                  {req.status === 'APPROVED' || req.status === 'OUT_OF_CAMPUS' ? (
+                  {isOutpassQrApprovedByRC(req) ? (
                     <button
                       onClick={() => setSelectedOutpassForPrint(req)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs shadow transition-all active:scale-95"
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-bold text-xs shadow transition-all active:scale-95 cursor-pointer"
                     >
                       <QrCode className="w-3.5 h-3.5" />
-                      <span>View Pass & Gate QR</span>
+                      <span>
+                        {(req.qrScanCount ?? 0) >= 2
+                          ? 'QR Used (2/2)'
+                          : `Valid QR (${2 - (req.qrScanCount ?? 0)} left)`}
+                      </span>
                     </button>
                   ) : (
                     <button
                       onClick={() => setSelectedOutpassForPrint(req)}
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition-colors"
+                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition-colors cursor-pointer"
                     >
                       <FileText className="w-3.5 h-3.5" />
-                      <span>View Form</span>
+                      <span>{req.status === 'REJECTED' ? 'Declined (QR Invalid)' : 'Awaiting RC (QR Locked)'}</span>
                     </button>
                   )}
                 </div>
@@ -666,6 +693,52 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
                   />
                   <p className="text-[10px] text-zinc-400 mt-0.5">RC will call this number for verification</p>
                 </div>
+              </div>
+
+              {/* Mess Presence Selection -> stores headcount in hostel_<mess_name> */}
+              <div className="p-4 rounded-xl bg-amber-950/25 border border-amber-800/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                    <Utensils className="w-4 h-4" />
+                    <span>Mess Presence Status (Saved to {getMessDbName(messName, currentUser.hostelBlock)})</span>
+                  </label>
+                  <select
+                    value={messName}
+                    onChange={(e) => setMessName(e.target.value)}
+                    className="px-2 py-1 rounded bg-zinc-950 border border-amber-800/70 text-[11px] font-mono text-amber-200 focus:outline-none"
+                  >
+                    {HOSTEL_MESSES.map(m => (
+                      <option key={m} value={m}>{m} ({getMessDbName(m)})</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMessPresence('ABSENT')}
+                    className={`py-2 px-3 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      messPresence === 'ABSENT'
+                        ? 'bg-amber-500 text-zinc-950 border-amber-400'
+                        : 'bg-zinc-950 text-zinc-300 border-zinc-800 hover:border-zinc-700'
+                    }`}
+                  >
+                    Absent in Mess (Reduce Food)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMessPresence('PRESENT')}
+                    className={`py-2 px-3 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      messPresence === 'PRESENT'
+                        ? 'bg-emerald-500 text-zinc-950 border-emerald-400'
+                        : 'bg-zinc-950 text-zinc-300 border-zinc-800 hover:border-zinc-700'
+                    }`}
+                  >
+                    Present in Mess (Keep Meals)
+                  </button>
+                </div>
+                <p className="text-[11px] text-zinc-400">
+                  Your mess headcount choice is shared with the Mess Supervisor & RC to prevent food wastage.
+                </p>
               </div>
 
               {/* Inmate Declaration */}

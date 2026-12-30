@@ -89,20 +89,22 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }`}
               >
                 <FileText className="w-3.5 h-3.5 text-blue-400" />
-                <span>Outpass Dashboard</span>
+                <span>{currentRole === 'GATEKEEPER' ? 'Student Log Dashboard' : 'Outpass Dashboard'}</span>
               </button>
 
-              <button
-                onClick={() => onSelectView('HOLIDAY_MESS')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  activeView === 'HOLIDAY_MESS'
-                    ? 'bg-amber-500 text-zinc-950 shadow'
-                    : 'text-zinc-400 hover:text-amber-300'
-                }`}
-              >
-                <Utensils className="w-3.5 h-3.5" />
-                <span>Holiday Hostel & Mess Count</span>
-              </button>
+              {currentRole !== 'GATEKEEPER' && (
+                <button
+                  onClick={() => onSelectView('HOLIDAY_MESS')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    activeView === 'HOLIDAY_MESS'
+                      ? 'bg-amber-500 text-zinc-950 shadow'
+                      : 'text-zinc-400 hover:text-amber-300'
+                  }`}
+                >
+                  <Utensils className="w-3.5 h-3.5" />
+                  <span>Mess Headcount</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -165,18 +167,20 @@ export const Navbar: React.FC<NavbarProps> = ({
               }`}
             >
               <FileText className="w-3.5 h-3.5 text-blue-400" />
-              <span>Outpass</span>
+              <span>{currentRole === 'GATEKEEPER' ? 'Student Log' : 'Outpass'}</span>
             </button>
 
-            <button
-              onClick={() => onSelectView('HOLIDAY_MESS')}
-              className={`flex items-center gap-1 px-3 py-1 rounded-lg ${
-                activeView === 'HOLIDAY_MESS' ? 'bg-amber-500 text-zinc-950 font-black' : 'text-zinc-400'
-              }`}
-            >
-              <Utensils className="w-3.5 h-3.5" />
-              <span>Holiday Mess Count</span>
-            </button>
+            {currentRole !== 'GATEKEEPER' && (
+              <button
+                onClick={() => onSelectView('HOLIDAY_MESS')}
+                className={`flex items-center gap-1 px-3 py-1 rounded-lg ${
+                  activeView === 'HOLIDAY_MESS' ? 'bg-amber-500 text-zinc-950 font-black' : 'text-zinc-400'
+                }`}
+              >
+                <Utensils className="w-3.5 h-3.5" />
+                <span>Mess Count</span>
+              </button>
+            )}
           </div>
         )}
       </div>

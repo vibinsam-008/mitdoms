@@ -16,9 +16,7 @@ import {
   getAcademicYear, 
   ewEndorseOutpass,
   getEWSummaryStats,
-  getSanitizedOperationalSanitationRecords,
-  BASELINE_BLOCK_CAPACITIES,
-  TOTAL_CAMPUS_CAPACITY
+  getSanitizedOperationalSanitationRecords
 } from '../firebase/dbService';
 import { PrintableOutpassModal } from './PrintableOutpassModal';
 import { 
@@ -52,23 +50,36 @@ import {
   Check,
   X,
   Eye,
-  Lock
+  Lock,
+  Trash2
 } from 'lucide-react';
 
 interface EWDashboardProps {
   currentUser: UserProfile;
   requests: OutpassRequest[];
+  registeredStudents?: UserProfile[];
   onNavigateToHolidayMess?: () => void;
+  onResetAllDatabases?: () => Promise<{ success: boolean; deletedDocs: number }>;
 }
 
 type DrillDownTarget = 'NATIVE_ALL' | 'NATIVE_AWAY' | 'NATIVE_APPROVED' | 'NATIVE_RETURNED' |
                        'MEDICAL_ALL' | 'MEDICAL_AWAY' | 'MEDICAL_APPROVED' | 'MEDICAL_RETURNED' |
                        'STATUS_ALL' | 'STATUS_PRESENT' | 'STATUS_AWAY' | 'STATUS_UNUSED' | 'STATUS_UNVERIFIED' | null;
 
-export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests, onNavigateToHolidayMess }) => {
+export const EWDashboard: React.FC<EWDashboardProps> = ({
+  currentUser,
+  requests,
+  registeredStudents = [],
+  onNavigateToHolidayMess,
+  onResetAllDatabases
+}) => {
   const currentAcademicYear = getAcademicYear();
   const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>(currentAcademicYear);
-  const [activeTab, setActiveTab] = useState<'EXECUTIVE_SUMMARY' | 'OPERATIONAL_SANITE' | 'CLINICAL_REGISTER' | 'MASTER_ROSTER' | 'AUDIT_LOGS'>('EXECUTIVE_SUMMARY');
+  const [activeTab, setActiveTab] = useState<'HISTORY_BY_DATE' | 'EXECUTIVE_SUMMARY' | 'OPERATIONAL_SANITE' | 'CLINICAL_REGISTER' | 'MASTER_ROSTER' | 'AUDIT_LOGS'>('HISTORY_BY_DATE');
+  const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
+  const [showResetModal, setShowResetModal] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const [resetMessage, setResetMessage] = useState<string | null>(null);
   
   // Comprehensive Filters (Requirement 3)
   const [selectedBlock, setSelectedBlock] = useState<string>('ALL');
@@ -103,13 +114,32 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
     }
   }, [activeTab]);
 
-  // Compute Server-synchronized EW Statistics
+  // Compute EW Statistics strictly from real DB records & registered students
   const ewStats = useMemo(() => {
-    return getEWSummaryStats(requests, selectedBlock, {
-      start: startDateFilter ? `${startDateFilter}T00:00:00.000Z` : undefined,
-      end: endDateFilter ? `${endDateFilter}T23:59:59.999Z` : undefined
-    });
-  }, [requests, selectedBlock, startDateFilter, endDateFilter]);
+    return getEWSummaryStats(
+      requests,
+      selectedBlock,
+      {
+        start: startDateFilter ? `${startDateFilter}T00:00:00.000Z` : undefined,
+        end: endDateFilter ? `${endDateFilter}T23:59:59.999Z` : undefined
+      },
+      registeredStudents
+    );
+  }, [requests, selectedBlock, startDateFilter, endDateFilter, registeredStudents]);
+
+  const handleConfirmReset = async () => {
+    if (!onResetAllDatabases) return;
+    setIsResetting(true);
+    setResetMessage(null);
+    try {
+      const res = await onResetAllDatabases();
+      setShowResetModal(false);
+      setResetMessage(`Database reset complete. Removed ${res.deletedDocs} document(s). All tables are now empty.`);
+      setTimeout(() => setResetMessage(null), 6000);
+    } finally {
+      setIsResetting(false);
+    }
+  };
 
   // Filtered requests based on all active filters
   const filteredRequests = useMemo(() => {
@@ -213,7 +243,8 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
         sanctioningOutpass.outpassId,
         decision,
         wardenRemarks || (decision === 'APPROVED' ? 'Sanctioned by Executive Warden' : 'Declined by Executive Warden'),
-        currentUser
+        currentUser,
+        sanctioningOutpass.hostelBlock
       );
       setSanctioningOutpass(null);
       setWardenRemarks('');
@@ -318,8 +349,18 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
                 onClick={onNavigateToHolidayMess}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold transition cursor-pointer"
               >
-                <span>Holiday Mess Planning</span>
+                <span>Mess Headcount</span>
                 <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {onResetAllDatabases && (
+              <button
+                onClick={() => setShowResetModal(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-950/60 hover:bg-red-900/70 text-red-300 border border-red-800/70 text-xs font-bold transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Reset DB to Empty</span>
               </button>
             )}
 
@@ -328,10 +369,17 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-zinc-950 font-bold text-xs shadow transition-all cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export Census CSV</span>
+              <span>Export CSV</span>
             </button>
           </div>
         </div>
+
+        {resetMessage && (
+          <div className="mt-4 p-3 rounded-xl bg-emerald-950/70 border border-emerald-700 text-emerald-200 text-xs flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{resetMessage}</span>
+          </div>
+        )}
 
         {/* ========================================================================= */}
         {/* THREE MANDATORY STATISTICAL SUMMARY CARDS: A, B, and C */}
@@ -626,6 +674,16 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
       {/* Navigation Tabs */}
       <div className="flex flex-wrap border-b border-zinc-800 gap-2 sm:gap-4">
         <button
+          onClick={() => setActiveTab('HISTORY_BY_DATE')}
+          className={`pb-3 px-3 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center gap-2 cursor-pointer ${
+            activeTab === 'HISTORY_BY_DATE' ? 'border-emerald-500 text-white' : 'border-transparent text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <Calendar className="w-4 h-4 text-emerald-400" />
+          <span>History of Outpass [by Date]</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('EXECUTIVE_SUMMARY')}
           className={`pb-3 px-3 text-xs sm:text-sm font-bold border-b-2 transition-all flex items-center gap-2 cursor-pointer ${
             activeTab === 'EXECUTIVE_SUMMARY' ? 'border-blue-500 text-white' : 'border-transparent text-zinc-400 hover:text-zinc-200'
@@ -678,6 +736,103 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
           <span>Institutional Audit Trail</span>
         </button>
       </div>
+
+      {/* ========================================================================= */}
+      {/* HISTORY OF OUTPASS [FILTERED BY DATE] — Exact Columns per Diagram 1       */}
+      {/* Dates shown are PLANNED dates entered while writing the outpass           */}
+      {/* ========================================================================= */}
+      {activeTab === 'HISTORY_BY_DATE' && (() => {
+        const dateRows = filteredRequests.filter(r => {
+          if (!historyDateFilter) return true;
+          const dep = (r.departureDateTime || '').slice(0, 10);
+          const ret = (r.returnDateTime || '').slice(0, 10);
+          return dep === historyDateFilter || ret === historyDateFilter || (dep <= historyDateFilter && ret >= historyDateFilter);
+        });
+        return (
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
+            <div className="p-4 sm:p-5 bg-zinc-950 border-b border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-emerald-400" />
+                  <span>History of Outpass [filtered by Date]</span>
+                </h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Reads across all <span className="font-mono text-emerald-300">hostel_&lt;block_name&gt;</span> databases. Dates shown below are the <strong className="text-zinc-200">planned leaving & arriving dates entered by the student</strong> on the outpass form.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={historyDateFilter}
+                  onChange={(e) => setHistoryDateFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500"
+                />
+                {historyDateFilter && (
+                  <button
+                    onClick={() => setHistoryDateFilter('')}
+                    className="text-xs text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {dateRows.length === 0 ? (
+              <div className="p-10 text-center text-xs text-zinc-400">
+                No outpass entries found in <span className="font-mono text-emerald-300">hostel_&lt;block_name&gt;</span>{historyDateFilter ? ` for ${historyDateFilter}` : ''}.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-zinc-950/90 text-zinc-400 font-mono border-b border-zinc-800">
+                    <tr>
+                      <th className="py-3 px-4">DOMS-ID</th>
+                      <th className="py-3 px-4">Name</th>
+                      <th className="py-3 px-4">Reg no</th>
+                      <th className="py-3 px-4">Branch</th>
+                      <th className="py-3 px-4">Leaving Date & Time (Planned)</th>
+                      <th className="py-3 px-4">Arriving Date & Time (Planned)</th>
+                      <th className="py-3 px-4">Block</th>
+                      <th className="py-3 px-4">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 text-zinc-200">
+                    {dateRows.map(r => (
+                      <tr
+                        key={r.outpassId}
+                        onClick={() => setSelectedForPrint(r)}
+                        className="hover:bg-zinc-800/40 cursor-pointer"
+                      >
+                        <td className="py-3 px-4 font-mono font-bold text-emerald-300">
+                          {r.domsId || r.outpassId}
+                        </td>
+                        <td className="py-3 px-4 font-bold text-white">{r.studentName}</td>
+                        <td className="py-3 px-4 font-mono text-blue-300 font-semibold">{r.studentRegNo}</td>
+                        <td className="py-3 px-4 text-zinc-300">{r.branch}</td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-zinc-200">
+                          {formatDate(r.departureDateTime)}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-amber-200">
+                          {formatDate(r.returnDateTime)}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-[11px] text-zinc-400">
+                          {r.hostelBlock}
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-zinc-800 text-zinc-200">
+                            {r.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* TAB 1: EXECUTIVE OVERVIEW & HEADCOUNT MATRIX */}
@@ -1125,6 +1280,43 @@ export const EWDashboard: React.FC<EWDashboardProps> = ({ currentUser, requests,
           outpass={selectedForPrint}
           onClose={() => setSelectedForPrint(null)}
         />
+      )}
+
+      {/* In-App Reset All Databases Confirmation Modal */}
+      {showResetModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-zinc-900 border border-red-800/80 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-950 border border-red-700 flex items-center justify-center text-red-400 shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Reset All Databases to Empty?</h3>
+                <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                  This permanently deletes all records across <span className="font-mono text-zinc-200">hostel_&lt;block_name&gt;</span>,{' '}
+                  <span className="font-mono text-zinc-200">hostel_&lt;mess_name&gt;</span>,{' '}
+                  <span className="font-mono text-zinc-200">log_student</span>, legacy collections, and local caches. Only continue if you want a completely blank database.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                onClick={() => setShowResetModal(false)}
+                disabled={isResetting}
+                className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-zinc-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConfirmReset}
+                disabled={isResetting}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-xs font-bold text-white cursor-pointer"
+              >
+                {isResetting ? 'Wiping Databases...' : 'Confirm Reset to Empty'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

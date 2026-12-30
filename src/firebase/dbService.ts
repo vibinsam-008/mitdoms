@@ -1,16 +1,24 @@
 import {
+  collection,
   doc,
   setDoc,
   getDoc,
-  onSnapshot
+  getDocs,
+  deleteDoc,
+  onSnapshot,
+  limit,
+  query
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType, ensureFirestoreActive } from './config';
-import { 
-  UserProfile, 
-  OutpassRequest, 
-  OutpassStatus, 
-  AuditLogEntry, 
+import { db, handleFirestoreError, OperationType } from './config';
+import {
+  UserProfile,
+  OutpassRequest,
+  OutpassStatus,
+  AuditLogEntry,
   Role,
+  MessHeadcountEntry,
+  MessPresenceStatus,
+  StudentLogEntry,
   HolidayPeriod,
   HolidayDeclaration,
   DailyMealRequirement,
@@ -20,7 +28,13 @@ import {
   OperationalSanitationRecord,
   isNativePlaceRequest,
   isApprovedMedicalRequest,
-  HOSTEL_BLOCKS
+  isOutpassQrApprovedByRC,
+  HOSTEL_BLOCKS,
+  HOSTEL_MESSES,
+  STUDENT_LOG_DB_NAME,
+  getBlockDbName,
+  getMessDbName,
+  getDefaultMessForBlock
 } from '../types';
 
 // Normalized key helper to prevent duplicate IDs and ensure valid Firestore document paths
@@ -32,113 +46,271 @@ export function normalizeId(id: string): string {
 export function getAcademicYear(): string {
   const now = new Date();
   const year = now.getFullYear();
-  const month = now.getMonth(); // 0-11
-  if (month >= 5) {
-    return `${year}-${year + 1}`;
-  } else {
-    return `${year - 1}-${year}`;
-  }
+  const month = now.getMonth();
+  return month >= 5 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
 }
 
-// Local cache keys
-const LOCAL_USERS_KEY = 'mit_outpass_users_cache';
-const LOCAL_REQUESTS_KEY = 'mit_outpass_requests_cache';
-const LOCAL_AUDIT_KEY = 'mit_outpass_audit_cache';
-const LOCAL_HOLIDAY_PERIODS_KEY = 'mit_holiday_periods_cache';
-const LOCAL_HOLIDAY_DECLARATIONS_KEY = 'mit_holiday_declarations_cache';
-const SEED_FLAG_KEY = 'mit_outpass_seeded_v6';
+// =========================================================================
+// CLEAN LOCAL CACHE KEYS (Starts EMPTY / null — zero pre-seeded mock data)
+// =========================================================================
+const SCHEMA_VERSION_KEY = 'mit_doms_schema_version';
+const CURRENT_SCHEMA_VERSION = 'v7_clean_3db_empty';
 
-// BroadcastChannel for sub-millisecond local/cross-tab synchronization
+const LOCAL_USERS_KEY = 'mit_doms_users_v7';
+const LOCAL_OUTPASSES_KEY = 'mit_doms_outpasses_v7';
+const LOCAL_MESS_KEY = 'mit_doms_mess_v7';
+const LOCAL_STUDENT_LOGS_KEY = 'mit_doms_student_logs_v7';
+const LOCAL_AUDIT_KEY = 'mit_doms_audit_v7';
+const LOCAL_HOLIDAY_PERIODS_KEY = 'mit_doms_holiday_periods_v7';
+const LOCAL_HOLIDAY_DECLARATIONS_KEY = 'mit_doms_holiday_declarations_v7';
+
+// BroadcastChannel for sub-millisecond cross-tab sync
 let syncChannel: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
   try {
-    syncChannel = new BroadcastChannel('mit_outpass_instant_sync');
+    syncChannel = new BroadcastChannel('mit_doms_3db_sync');
   } catch {
     syncChannel = null;
   }
 }
 
-function notifyLocalSync(data: OutpassRequest) {
+function broadcastSync(type: 'OUTPASS' | 'MESS' | 'LOG' | 'USER' | 'RESET') {
   try {
-    syncChannel?.postMessage({ type: 'OUTPASS_UPDATED', payload: data });
+    syncChannel?.postMessage({ type, ts: Date.now() });
   } catch {
-    // Ignore channel error
+    // Ignore channel errors
   }
   try {
-    localStorage.setItem('mit_last_sync_timestamp', Date.now().toString());
+    localStorage.setItem('mit_doms_last_sync', `${type}_${Date.now()}`);
   } catch {
-    // Ignore storage error
-  }
-}
-
-function getLocalUsers(): UserProfile[] {
-  if (typeof localStorage === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(LOCAL_USERS_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalUser(user: UserProfile) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const users = getLocalUsers().filter(u => u.uniqueId.toUpperCase() !== user.uniqueId.toUpperCase());
-    users.push(user);
-    localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(users));
-  } catch (e) {
-    console.error('Local cache save failed', e);
-  }
-}
-
-function getLocalRequests(): OutpassRequest[] {
-  if (typeof localStorage === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(LOCAL_REQUESTS_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalRequest(req: OutpassRequest) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const reqs = getLocalRequests().filter(r => r.outpassId !== req.outpassId);
-    reqs.unshift(req);
-    localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(reqs));
-  } catch (e) {
-    console.error('Local requests cache failed', e);
+    // Ignore storage errors
   }
 }
 
 /**
- * Checks if a Unique ID (Register No, Staff ID, Warden ID, or Badge ID) already exists
+ * Clears all stale pre-v7 demo caches once on boot so the app starts cleanly EMPTY.
+ * Does NOT seed any mock users, outpasses, or declarations.
  */
-export async function checkIfUniqueIdExists(uniqueId: string): Promise<{ exists: boolean; existingRole?: Role; existingUser?: UserProfile }> {
+export function ensureCleanEmptyDatabase(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const version = localStorage.getItem(SCHEMA_VERSION_KEY);
+    if (version !== CURRENT_SCHEMA_VERSION) {
+      const staleKeys = [
+        'mit_outpass_users_cache',
+        'mit_outpass_requests_cache',
+        'mit_outpass_audit_cache',
+        'mit_holiday_periods_cache',
+        'mit_holiday_declarations_cache',
+        'mit_outpass_seeded_v6',
+        'mit_outpass_seeded_v5',
+        'mit_outpass_session_user',
+        'mit_outpass_session_role',
+        'mit_last_sync_timestamp',
+        LOCAL_USERS_KEY,
+        LOCAL_OUTPASSES_KEY,
+        LOCAL_MESS_KEY,
+        LOCAL_STUDENT_LOGS_KEY,
+        LOCAL_AUDIT_KEY,
+        LOCAL_HOLIDAY_PERIODS_KEY,
+        LOCAL_HOLIDAY_DECLARATIONS_KEY
+      ];
+      staleKeys.forEach(k => localStorage.removeItem(k));
+      localStorage.setItem(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Backward-compatible no-op stub: never seeds fake/demo data.
+ */
+export function seedInitialDemoData(): void {
+  ensureCleanEmptyDatabase();
+}
+
+// =========================================================================
+// SAFE LOCAL CACHE READ / WRITE HELPERS
+// =========================================================================
+function readLocalArray<T>(key: string): T[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalArray<T>(key: string, items: T[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify(items));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getLocalUsers(): UserProfile[] {
+  return readLocalArray<UserProfile>(LOCAL_USERS_KEY);
+}
+
+function saveLocalUser(user: UserProfile): void {
+  const updated = getLocalUsers().filter(u => normalizeId(u.uniqueId) !== normalizeId(user.uniqueId));
+  updated.push(user);
+  writeLocalArray(LOCAL_USERS_KEY, updated);
+}
+
+function getLocalOutpasses(): OutpassRequest[] {
+  return readLocalArray<OutpassRequest>(LOCAL_OUTPASSES_KEY);
+}
+
+function saveLocalOutpass(req: OutpassRequest): void {
+  const updated = getLocalOutpasses().filter(r => r.outpassId !== req.outpassId);
+  updated.unshift(req);
+  writeLocalArray(LOCAL_OUTPASSES_KEY, updated);
+}
+
+function getLocalMessEntries(): MessHeadcountEntry[] {
+  return readLocalArray<MessHeadcountEntry>(LOCAL_MESS_KEY);
+}
+
+function saveLocalMessEntry(entry: MessHeadcountEntry): void {
+  const updated = getLocalMessEntries().filter(
+    e => !(e.messDbName === entry.messDbName && e.entryId === entry.entryId)
+  );
+  updated.unshift(entry);
+  writeLocalArray(LOCAL_MESS_KEY, updated);
+}
+
+function getLocalStudentLogs(): StudentLogEntry[] {
+  return readLocalArray<StudentLogEntry>(LOCAL_STUDENT_LOGS_KEY);
+}
+
+function saveLocalStudentLog(entry: StudentLogEntry): void {
+  const updated = getLocalStudentLogs().filter(l => l.domsId !== entry.domsId);
+  updated.unshift(entry);
+  writeLocalArray(LOCAL_STUDENT_LOGS_KEY, updated);
+}
+
+// =========================================================================
+// FULL DATABASE RESET TO NULL / EMPTY (Firestore + Local Cache + Server)
+// =========================================================================
+async function wipeCollection(collectionName: string): Promise<number> {
+  let deleted = 0;
+  try {
+    const snap = await getDocs(collection(db, collectionName));
+    const deletions = snap.docs.map(d => deleteDoc(d.ref).then(() => { deleted++; }).catch(() => {}));
+    await Promise.all(deletions);
+  } catch {
+    // Non-fatal if collection does not exist or rules restrict legacy deletion
+  }
+  return deleted;
+}
+
+/**
+ * Deletes every document across all 3 active database families
+ * (`hostel_<block_name>`, `hostel_<mess_name>`, `log_student`),
+ * registered user collections, legacy collections, and local caches.
+ */
+export async function resetAllDatabasesToNull(): Promise<{ success: boolean; deletedDocs: number }> {
+  let deletedDocs = 0;
+
+  const collectionsToWipe = new Set<string>([
+    ...HOSTEL_BLOCKS.map(b => getBlockDbName(b)),
+    ...HOSTEL_MESSES.map(m => getMessDbName(m)),
+    STUDENT_LOG_DB_NAME,
+    'users',
+    'students',
+    'admins',
+    'audit_logs',
+    'requests',
+    'holiday_declarations',
+    'holiday_periods',
+    'system_config'
+  ]);
+
+  for (const col of collectionsToWipe) {
+    deletedDocs += await wipeCollection(col);
+  }
+
+  // Clear local storage caches
+  if (typeof localStorage !== 'undefined') {
+    [
+      LOCAL_USERS_KEY,
+      LOCAL_OUTPASSES_KEY,
+      LOCAL_MESS_KEY,
+      LOCAL_STUDENT_LOGS_KEY,
+      LOCAL_AUDIT_KEY,
+      LOCAL_HOLIDAY_PERIODS_KEY,
+      LOCAL_HOLIDAY_DECLARATIONS_KEY
+    ].forEach(k => localStorage.removeItem(k));
+    localStorage.setItem(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION);
+  }
+
+  // Also reset server in-memory stores if backend is reachable
+  try {
+    await fetch('/api/admin/reset', { method: 'POST' });
+  } catch {
+    // Ignore if offline
+  }
+
+  broadcastSync('RESET');
+  return { success: true, deletedDocs };
+}
+
+// =========================================================================
+// REGISTERED USERS (EMPTY BY DEFAULT — APPEND ONLY ON REGISTRATION)
+// =========================================================================
+export async function getAllRegisteredStudents(): Promise<UserProfile[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'students'), limit(500)));
+    const students: UserProfile[] = snap.docs.map(d => d.data() as UserProfile);
+    if (students.length > 0) {
+      return students;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'students');
+  }
+  return getLocalUsers().filter(u => u.role === 'STUDENT');
+}
+
+export function subscribeToRegisteredStudents(
+  callback: (students: UserProfile[]) => void
+): () => void {
+  const local = getLocalUsers().filter(u => u.role === 'STUDENT');
+  callback(local);
+
+  try {
+    return onSnapshot(
+      query(collection(db, 'students'), limit(500)),
+      snap => {
+        const list = snap.docs.map(d => d.data() as UserProfile);
+        list.forEach(saveLocalUser);
+        callback(list);
+      },
+      err => {
+        handleFirestoreError(err, OperationType.GET, 'students');
+      }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'students');
+    return () => {};
+  }
+}
+
+export async function checkIfUniqueIdExists(
+  uniqueId: string
+): Promise<{ exists: boolean; existingRole?: Role; existingUser?: UserProfile }> {
   const cleanId = normalizeId(uniqueId);
   if (!cleanId) return { exists: false };
 
-  // 1. Check shared user registry document in Firestore
-  try {
-    const regSnap = await getDoc(doc(db, 'system_config', 'user_registry'));
-    if (regSnap.exists()) {
-      const data = regSnap.data() as Record<string, UserProfile>;
-      if (data && data[cleanId]) {
-        return { exists: true, existingRole: data[cleanId].role, existingUser: data[cleanId] };
-      }
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, 'system_config/user_registry');
-  }
-
-  // 2. Check direct student or admin collection document
   try {
     const studentSnap = await getDoc(doc(db, 'students', cleanId));
     if (studentSnap.exists()) {
       const data = studentSnap.data() as UserProfile;
-      return { exists: true, existingRole: data.role || 'STUDENT', existingUser: data };
+      return { exists: true, existingRole: 'STUDENT', existingUser: data };
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `students/${cleanId}`);
@@ -154,7 +326,16 @@ export async function checkIfUniqueIdExists(uniqueId: string): Promise<{ exists:
     handleFirestoreError(err, OperationType.GET, `admins/${cleanId}`);
   }
 
-  // 3. Check local cache
+  try {
+    const userSnap = await getDoc(doc(db, 'users', cleanId));
+    if (userSnap.exists()) {
+      const data = userSnap.data() as UserProfile;
+      return { exists: true, existingRole: data.role, existingUser: data };
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${cleanId}`);
+  }
+
   const local = getLocalUsers().find(u => normalizeId(u.uniqueId) === cleanId);
   if (local) {
     return { exists: true, existingRole: local.role, existingUser: local };
@@ -163,10 +344,9 @@ export async function checkIfUniqueIdExists(uniqueId: string): Promise<{ exists:
   return { exists: false };
 }
 
-/**
- * Registers a new user with strict duplicate ID check across Firestore & local cache.
- */
-export async function registerUser(profile: Omit<UserProfile, 'id' | 'createdAt'>): Promise<{ success: boolean; user?: UserProfile; error?: string }> {
+export async function registerUser(
+  profile: Omit<UserProfile, 'id' | 'createdAt'>
+): Promise<{ success: boolean; user?: UserProfile; error?: string }> {
   const cleanId = normalizeId(profile.uniqueId);
   if (!cleanId) {
     return { success: false, error: 'A valid Unique ID (Register Number / Staff ID) is required.' };
@@ -176,390 +356,424 @@ export async function registerUser(profile: Omit<UserProfile, 'id' | 'createdAt'
   if (check.exists) {
     return {
       success: false,
-      error: `Duplicate ID Error: An account with ID "${profile.uniqueId}" already exists as a ${check.existingRole || 'user'}. Duplication is strictly prevented.`
+      error: `Duplicate ID Error: An account with ID "${profile.uniqueId}" already exists as ${check.existingRole || 'a user'}.`
     };
   }
+
+  const resolvedBlock = profile.hostelBlock || (profile.role === 'STUDENT' || profile.role === 'RC' ? HOSTEL_BLOCKS[0] : undefined);
+  const resolvedMess = profile.messName || (resolvedBlock ? getDefaultMessForBlock(resolvedBlock) : undefined);
 
   const newProfile: UserProfile = {
     ...profile,
     id: `USR_${cleanId}`,
     uniqueId: profile.uniqueId.trim(),
+    hostelBlock: resolvedBlock,
+    blockDbName: resolvedBlock && resolvedBlock !== 'All Blocks' ? getBlockDbName(resolvedBlock) : undefined,
+    messName: resolvedMess,
+    messDbName: resolvedMess ? getMessDbName(resolvedMess, resolvedBlock) : undefined,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
 
-  // 1. Save to role-specific authorized collection in Firestore
+  // Strip undefined properties for Firestore compatibility
+  const cleanPayload = Object.fromEntries(
+    Object.entries(newProfile).filter(([, v]) => v !== undefined)
+  ) as UserProfile;
+
+  const targetCol = profile.role === 'STUDENT' ? 'students' : 'admins';
   try {
-    if (profile.role === 'STUDENT') {
-      await setDoc(doc(db, 'students', cleanId), newProfile);
-    } else {
-      await setDoc(doc(db, 'admins', cleanId), newProfile);
-    }
+    await setDoc(doc(db, targetCol, cleanId), cleanPayload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `${profile.role === 'STUDENT' ? 'students' : 'admins'}/${cleanId}`);
+    handleFirestoreError(err, OperationType.CREATE, `${targetCol}/${cleanId}`);
   }
 
-  // 2. Add to centralized user registry for fast cross-device duplicate checks
   try {
-    await setDoc(doc(db, 'system_config', 'user_registry'), {
-      [cleanId]: newProfile,
-      lastUpdated: new Date().toISOString()
-    }, { merge: true });
-  } catch {
-    // Non-blocking fallback
+    await setDoc(doc(db, 'users', cleanId), cleanPayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${cleanId}`);
   }
 
-  // 3. Save to local cache
-  saveLocalUser(newProfile);
+  saveLocalUser(cleanPayload);
+  broadcastSync('USER');
 
-  // Background audit log
   recordAuditLog({
     eventId: `LOG_REG_${cleanId}_${Date.now()}`,
     outpassId: 'SYSTEM_USER',
-    action: `USER_REGISTRATION_${newProfile.role}`,
-    actorRole: newProfile.role,
-    actorName: newProfile.name,
-    actorId: newProfile.uniqueId,
+    action: `USER_REGISTERED_${cleanPayload.role}`,
+    actorRole: cleanPayload.role,
+    actorName: cleanPayload.name,
+    actorId: cleanPayload.uniqueId,
     timestamp: new Date().toISOString(),
-    remarks: `User registered with ID ${newProfile.uniqueId} for ${newProfile.role} (${newProfile.hostelBlock || 'All Hostels'})`,
+    remarks: `Registered in ${targetCol}. Block DB: ${cleanPayload.blockDbName || 'ALL'}, Mess DB: ${cleanPayload.messDbName || 'N/A'}`,
     academicYear: getAcademicYear()
   }).catch(() => {});
 
-  return { success: true, user: newProfile };
+  return { success: true, user: cleanPayload };
 }
 
-/**
- * Authenticates user by role and Unique ID / Email across Firestore & local cache.
- */
-export async function loginUser(role: Role, identifier: string, password?: string): Promise<{ success: boolean; user?: UserProfile; error?: string }> {
-  const clean = identifier.trim().toLowerCase();
+export async function loginUser(
+  role: Role,
+  identifier: string,
+  password?: string
+): Promise<{ success: boolean; user?: UserProfile; error?: string }> {
+  const cleanEmail = identifier.trim().toLowerCase();
   const cleanId = normalizeId(identifier);
-
   let foundUser: UserProfile | null = null;
 
-  // 1. Direct fetch from role-authorized collection
-  try {
-    if (role === 'STUDENT') {
-      const snap = await getDoc(doc(db, 'students', cleanId));
+  const targetCol = role === 'STUDENT' ? 'students' : 'admins';
+  if (cleanId) {
+    try {
+      const snap = await getDoc(doc(db, targetCol, cleanId));
       if (snap.exists()) {
         foundUser = snap.data() as UserProfile;
       }
-    } else {
-      const snap = await getDoc(doc(db, 'admins', cleanId));
-      if (snap.exists()) {
-        foundUser = snap.data() as UserProfile;
-      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `${targetCol}/${cleanId}`);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `${role === 'STUDENT' ? 'students' : 'admins'}/${cleanId}`);
   }
 
-  // 2. Check centralized user registry document
+  // Try matching by email in `users` collection if not found by ID
   if (!foundUser) {
     try {
-      const regSnap = await getDoc(doc(db, 'system_config', 'user_registry'));
-      if (regSnap.exists()) {
-        const data = regSnap.data() as Record<string, UserProfile>;
-        if (data) {
-          if (data[cleanId]) {
-            foundUser = data[cleanId];
-          } else {
-            // Check by email
-            const matched = Object.values(data).find(
-              u => u && typeof u === 'object' && u.email && u.email.toLowerCase() === clean
-            );
-            if (matched) {
-              foundUser = matched;
-            }
-          }
+      const snap = await getDocs(query(collection(db, 'users'), limit(300)));
+      for (const d of snap.docs) {
+        const u = d.data() as UserProfile;
+        if (
+          normalizeId(u.uniqueId) === cleanId ||
+          (u.email && u.email.toLowerCase() === cleanEmail)
+        ) {
+          foundUser = u;
+          break;
         }
       }
     } catch {
-      // Non-blocking fallback
+      // Non-fatal fallback
     }
   }
 
-  // 3. Fallback to local cache
+  // Local cache fallback
   if (!foundUser) {
-    const local = getLocalUsers().find(
-      u => (normalizeId(u.uniqueId) === cleanId || u.email.toLowerCase() === clean) && u.role === role
-    );
-    if (local) {
-      foundUser = local;
-    }
+    foundUser =
+      getLocalUsers().find(
+        u =>
+          (normalizeId(u.uniqueId) === cleanId ||
+            (u.email && u.email.toLowerCase() === cleanEmail)) &&
+          u.role === role
+      ) || null;
   }
 
   if (!foundUser) {
     return {
       success: false,
-      error: `No ${role} account found with ID or Email "${identifier}". Please check your credentials or register a new account.`
+      error: `No ${role} account found for "${identifier}". Please register first.`
     };
   }
 
   if (foundUser.role !== role) {
     return {
       success: false,
-      error: `This account is registered as ${foundUser.role}, not ${role}. Please switch to the ${foundUser.role} portal.`
+      error: `This account is registered as ${foundUser.role}, not ${role}. Switch to the ${foundUser.role} portal.`
     };
   }
 
-  if (foundUser.password && password && foundUser.password !== password) {
+  if (foundUser.password && foundUser.password !== password) {
     return { success: false, error: 'Incorrect password. Please try again.' };
   }
 
-  // Sync to local cache for instant future access
   saveLocalUser(foundUser);
-
   return { success: true, user: foundUser };
 }
 
+// =========================================================================
+// DATE RANGE HELPER
+// =========================================================================
+export function generateDateRangeList(startDateStr: string, endDateStr: string): string[] {
+  const dates: string[] = [];
+  const start = new Date(startDateStr.slice(0, 10));
+  const end = new Date(endDateStr.slice(0, 10));
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) return dates;
+  const cursor = new Date(start);
+  let safety = 0;
+  while (cursor <= end && safety < 90) {
+    dates.push(cursor.toISOString().split('T')[0]);
+    cursor.setDate(cursor.getDate() + 1);
+    safety++;
+  }
+  return dates;
+}
+
+// =========================================================================
+// DATABASE #1: hostel_<block_name> (OUTPASS ENTRIES PER HOSTEL BLOCK)
+// Shared by: Student Portal, RC Portal, Executive Warden (Hostel Office)
+// =========================================================================
+
 /**
- * Creates an Outpass Application with ultra-low latency push
+ * Creates a new outpass entry exclusively inside `hostel_<block_name>`,
+ * AND records student's mess presence/absence in `hostel_<mess_name>`.
  */
 export async function createOutpass(
   data: Omit<OutpassRequest, 'outpassId' | 'status' | 'verificationToken' | 'academicYear' | 'createdAt' | 'updatedAt'>
 ): Promise<{ success: boolean; outpass?: OutpassRequest; error?: string }> {
+  const blockName = data.hostelBlock || 'Marutham';
+  const blockDbName = getBlockDbName(blockName);
+  const messName = data.messName || getDefaultMessForBlock(blockName);
+  const messDbName = getMessDbName(messName, blockName);
+  const messPresence: MessPresenceStatus = data.messPresence || 'ABSENT';
+
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-  const outpassId = `OP-${new Date().getFullYear()}-${randomSuffix}`;
-  const verificationToken = `TOKEN-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+  const domsId = `DOMS-${new Date().getFullYear()}-${randomSuffix}`;
+  const verificationToken = `QR-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+  const now = new Date().toISOString();
 
   const request: OutpassRequest = {
     ...data,
-    outpassId,
+    outpassId: domsId,
+    domsId,
+    hostelBlock: blockName,
+    blockDbName,
+    messName,
+    messDbName,
+    messPresence,
     status: 'PENDING_RC',
+    qrScanCount: 0,
+    qrValid: false, // Becomes true ONLY when RC approves!
     verificationToken,
     academicYear: getAcademicYear(),
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
+    createdAt: now,
+    updatedAt: now
   };
 
-  // 1. Save to local cache immediately (0ms)
-  saveLocalRequest(request);
+  const cleanPayload = Object.fromEntries(
+    Object.entries(request).filter(([, v]) => v !== undefined)
+  ) as OutpassRequest;
 
-  // 2. Broadcast immediately on local channels (<2ms)
-  notifyLocalSync(request);
-
-  // 3. Write directly to individual requests document in Firestore
+  // 1. Write exclusively to `hostel_<block_name>/<domsId>`
   try {
-    await setDoc(doc(db, 'requests', outpassId), request);
+    await setDoc(doc(db, blockDbName, domsId), cleanPayload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `requests/${outpassId}`);
+    handleFirestoreError(err, OperationType.CREATE, `${blockDbName}/${domsId}`);
+    return { success: false, error: 'Failed to save outpass in hostel block database.' };
   }
 
-  // 4. Update centralized real-time registry in system_config (triggers cross-device onSnapshot push)
-  try {
-    await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-      outpassesMap: {
-        [outpassId]: request
-      },
-      lastUpdated: new Date().toISOString()
-    }, { merge: true });
-  } catch {
-    // Non-blocking fallback
-  }
+  saveLocalOutpass(cleanPayload);
 
-  // 5. Update specialized hostel block database partition
-  if (request.hostelBlock) {
-    const blockKey = normalizeId(request.hostelBlock);
-    try {
-      await setDoc(doc(db, 'system_config', `block_${blockKey}`), {
-        blockKey,
-        blockName: request.hostelBlock,
-        outpassesMap: {
-          [outpassId]: request
-        },
-        lastUpdated: new Date().toISOString()
-      }, { merge: true });
-    } catch {
-      // Non-blocking fallback
-    }
-  }
+  // 2. Simultaneously write mess presence/absence entries into `hostel_<mess_name>`
+  const outpassDates = generateDateRangeList(
+    data.departureDateTime,
+    data.returnDateTime
+  );
+  const datesToRecord = outpassDates.length > 0 ? outpassDates : [now.slice(0, 10)];
 
-  // 6. Record audit log asynchronously in the background
+  await Promise.all(
+    datesToRecord.map(async date => {
+      const entryId = `${date}_${normalizeId(data.studentRegNo)}`;
+      const isPresent = messPresence === 'PRESENT';
+      const messEntry: MessHeadcountEntry = {
+        entryId,
+        domsId,
+        date,
+        studentRegNo: data.studentRegNo,
+        studentName: data.studentName,
+        branch: data.branch || 'General',
+        hostelBlock: blockName,
+        roomNumber: data.roomNumber,
+        messName,
+        messDbName,
+        status: messPresence,
+        breakfast: isPresent,
+        lunch: isPresent,
+        dinner: isPresent,
+        rcApproved: false,
+        source: 'OUTPASS',
+        notes: `Linked to ${domsId} (${data.destination})`,
+        updatedAt: now
+      };
+      try {
+        await setDoc(doc(db, messDbName, entryId), messEntry, { merge: true });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `${messDbName}/${entryId}`);
+      }
+      saveLocalMessEntry(messEntry);
+    })
+  );
+
+  broadcastSync('OUTPASS');
+  broadcastSync('MESS');
+
   recordAuditLog({
-    eventId: `LOG_REQ_${outpassId}_${Date.now()}`,
-    outpassId,
+    eventId: `LOG_CREATE_${domsId}_${Date.now()}`,
+    outpassId: domsId,
     action: 'OUTPASS_CREATED',
     actorRole: 'STUDENT',
-    actorName: request.studentName,
-    actorId: request.studentRegNo,
-    timestamp: new Date().toISOString(),
-    remarks: `Application submitted for destination: ${request.destination} (${request.proposedDays} days) • Block: ${request.hostelBlock}`,
-    academicYear: request.academicYear
+    actorName: data.studentName,
+    actorId: data.studentRegNo,
+    timestamp: now,
+    remarks: `Saved to ${blockDbName}. Mess status (${messPresence}) saved to ${messDbName}.`,
+    academicYear: cleanPayload.academicYear
   }).catch(() => {});
 
-  return { success: true, outpass: request };
+  return { success: true, outpass: cleanPayload };
 }
 
 /**
- * Fetch fresh outpasses directly from server with minimum latency
+ * Fetch all outpass entries from a specific hostel block database `hostel_<block_name>`.
  */
-export async function fetchOutpassesFromServer(): Promise<OutpassRequest[]> {
+export async function fetchBlockOutpasses(blockName: string): Promise<OutpassRequest[]> {
+  const blockDbName = getBlockDbName(blockName);
   try {
-    const snap = await getDoc(doc(db, 'system_config', 'outpass_registry'));
-    if (snap.exists()) {
-      const data = snap.data();
-      const map = data.outpassesMap as Record<string, OutpassRequest> | undefined;
-      const list: OutpassRequest[] = [];
-
-      if (map) {
-        Object.values(map).forEach(req => {
-          if (req && req.outpassId) {
-            list.push(req);
-            saveLocalRequest(req);
-          }
-        });
-      }
-
-      list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      if (list.length > 0) {
-        return list;
-      }
-    }
+    const snap = await getDocs(query(collection(db, blockDbName), limit(250)));
+    const list = snap.docs
+      .map(d => d.data() as OutpassRequest)
+      .filter(r => r && r.outpassId);
+    list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return list;
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, 'system_config/outpass_registry');
+    handleFirestoreError(err, OperationType.GET, blockDbName);
+    return getLocalOutpasses().filter(r => getBlockDbName(r.hostelBlock) === blockDbName);
   }
-
-  return getLocalRequests();
 }
 
 /**
- * Real-time ultra-low latency subscription to Outpasses
- * Subscribes to system_config/outpass_registry via onSnapshot.
- * Delivers sub-second updates across all mobile phones, tablets, and laptops!
+ * Fetch all outpass entries across EVERY `hostel_<block_name>` database.
+ * Used by Executive Warden (Hostel Office) and Gatekeeper lookup.
+ */
+export async function fetchAllHostelBlockOutpasses(): Promise<OutpassRequest[]> {
+  const results: OutpassRequest[] = [];
+  await Promise.all(
+    HOSTEL_BLOCKS.map(async block => {
+      const list = await fetchBlockOutpasses(block);
+      results.push(...list);
+    })
+  );
+  const dedup = new Map<string, OutpassRequest>();
+  results.forEach(r => dedup.set(r.outpassId, r));
+  const merged = Array.from(dedup.values()).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  writeLocalArray(LOCAL_OUTPASSES_KEY, merged);
+  return merged;
+}
+
+/**
+ * Real-time subscription across all `hostel_<block_name>` databases.
+ * Returns clean empty array when DB is empty.
  */
 export function subscribeToOutpasses(
   callback: (requests: OutpassRequest[], isNewArrival?: boolean) => void
 ): () => void {
-  let knownIds = new Set<string>();
-  getLocalRequests().forEach(r => knownIds.add(r.outpassId));
+  const perBlock = new Map<string, OutpassRequest[]>();
+  const knownIds = new Set<string>();
 
-  const processSnapshot = (snapshotDocs: OutpassRequest[]) => {
-    let hasNewArrival = false;
-    snapshotDocs.forEach(r => {
-      if (!knownIds.has(r.outpassId) && r.status === 'PENDING_RC') {
-        hasNewArrival = true;
-      }
-      knownIds.add(r.outpassId);
+  const emitMerged = (detectNew = false) => {
+    const dedup = new Map<string, OutpassRequest>();
+    perBlock.forEach(list => {
+      list.forEach(item => {
+        if (item && item.outpassId) {
+          dedup.set(item.outpassId, item);
+        }
+      });
     });
 
-    snapshotDocs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    snapshotDocs.forEach(item => saveLocalRequest(item));
-    callback(snapshotDocs, hasNewArrival);
-  };
-
-  // 1. Initial immediate delivery from local cache (0ms perceived latency)
-  const initialLocal = getLocalRequests();
-  if (initialLocal.length > 0) {
-    callback(initialLocal, false);
-  }
-
-  // 2. Primary Firestore onSnapshot on system_config/outpass_registry
-  let unsubscribeFirestore = () => {};
-  try {
-    unsubscribeFirestore = onSnapshot(
-      doc(db, 'system_config', 'outpass_registry'),
-      { includeMetadataChanges: true },
-      snapshot => {
-        if (!snapshot.exists()) return;
-        const data = snapshot.data();
-        const map = data.outpassesMap as Record<string, OutpassRequest> | undefined;
-        const list: OutpassRequest[] = [];
-        if (map) {
-          Object.values(map).forEach(r => {
-            if (r && r.outpassId) {
-              list.push(r);
-            }
-          });
-        }
-        if (list.length > 0) {
-          processSnapshot(list);
-        }
-      },
-      error => {
-        handleFirestoreError(error, OperationType.GET, 'system_config/outpass_registry');
-        fetchOutpassesFromServer().then(list => processSnapshot(list));
-      }
+    const merged = Array.from(dedup.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, 'system_config/outpass_registry');
-  }
 
-  // 3. Low-Latency 2.5-second Heartbeat
-  const intervalId = setInterval(async () => {
-    if (typeof document !== 'undefined' && document.hidden) return; // Conserve battery
-    try {
-      const snap = await getDoc(doc(db, 'system_config', 'outpass_registry'));
-      if (snap.exists()) {
-        const map = snap.data().outpassesMap as Record<string, OutpassRequest> | undefined;
-        if (map) {
-          const list = Object.values(map).filter(r => r && r.outpassId);
-          if (list.length > 0) {
-            processSnapshot(list);
-          }
+    let hasNew = false;
+    if (detectNew) {
+      for (const r of merged) {
+        if (!knownIds.has(r.outpassId) && r.status === 'PENDING_RC') {
+          hasNew = true;
         }
       }
-    } catch {
-      // Ignore background heartbeat error
     }
-  }, 2500);
-
-  // 4. Instant wake-up on Mobile Unlock / Tab Focus / Network Online
-  const handleWakeUp = () => {
-    ensureFirestoreActive().catch(() => {});
-    fetchOutpassesFromServer().then(list => processSnapshot(list));
+    merged.forEach(r => knownIds.add(r.outpassId));
+    writeLocalArray(LOCAL_OUTPASSES_KEY, merged);
+    callback(merged, hasNew);
   };
 
-  if (typeof window !== 'undefined') {
-    window.addEventListener('focus', handleWakeUp);
-    window.addEventListener('online', handleWakeUp);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        handleWakeUp();
-      }
-    });
+  // Emit current local cache immediately (empty when reset!)
+  callback(getLocalOutpasses(), false);
 
-    // 5. Cross-tab instant storage event
-    window.addEventListener('storage', (e) => {
-      if (e.key === 'mit_last_sync_timestamp' || e.key === LOCAL_REQUESTS_KEY) {
-        callback(getLocalRequests(), true);
-      }
-    });
+  const unsubs: Array<() => void> = [];
+  let initialSnapshotCount = 0;
 
-    // 6. BroadcastChannel message handler
-    if (syncChannel) {
-      syncChannel.onmessage = (event) => {
-        if (event.data?.type === 'OUTPASS_UPDATED') {
-          const fresh = getLocalRequests();
-          processSnapshot(fresh);
+  HOSTEL_BLOCKS.forEach(block => {
+    const dbName = getBlockDbName(block);
+    try {
+      const unsub = onSnapshot(
+        query(collection(db, dbName), limit(200)),
+        snap => {
+          const list = snap.docs
+            .map(d => d.data() as OutpassRequest)
+            .filter(r => r && r.outpassId && r.studentRegNo);
+          perBlock.set(dbName, list);
+          initialSnapshotCount++;
+          emitMerged(initialSnapshotCount > HOSTEL_BLOCKS.length);
+        },
+        err => {
+          handleFirestoreError(err, OperationType.GET, dbName);
         }
-      };
+      );
+      unsubs.push(unsub);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, dbName);
     }
-  }
+  });
 
   return () => {
-    unsubscribeFirestore();
-    clearInterval(intervalId);
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('focus', handleWakeUp);
-      window.removeEventListener('online', handleWakeUp);
-    }
+    unsubs.forEach(u => u());
   };
 }
 
+export async function fetchOutpassesFromServer(): Promise<OutpassRequest[]> {
+  return fetchAllHostelBlockOutpasses();
+}
+
 /**
- * RC Action: Approve or Reject Student Outpass
+ * Finds an outpass by DOMS-ID across all `hostel_<block_name>` collections.
+ */
+async function findOutpassById(
+  domsId: string,
+  hintBlockDbName?: string
+): Promise<{ outpass: OutpassRequest; blockDbName: string } | null> {
+  const cleanId = domsId.trim();
+  const tryDbs = hintBlockDbName
+    ? [hintBlockDbName, ...HOSTEL_BLOCKS.map(b => getBlockDbName(b)).filter(d => d !== hintBlockDbName)]
+    : HOSTEL_BLOCKS.map(b => getBlockDbName(b));
+
+  for (const dbName of tryDbs) {
+    try {
+      const snap = await getDoc(doc(db, dbName, cleanId));
+      if (snap.exists()) {
+        return { outpass: snap.data() as OutpassRequest, blockDbName: dbName };
+      }
+    } catch {
+      // Try next block DB
+    }
+  }
+
+  return null;
+}
+
+/**
+ * RC Action: Accept or Decline an outpass in `hostel_<block_name>`,
+ * activate/revoke the QR e-Outpass flag, and sync `rcApproved` to `hostel_<mess_name>`.
  */
 export async function rcReviewOutpass(
   outpassId: string,
   decision: 'APPROVED' | 'REJECTED',
   remarks: string,
   parentCallVerified: boolean,
-  rcUser: UserProfile
-): Promise<boolean> {
+  rcUser: UserProfile,
+  blockHint?: string
+): Promise<{ success: boolean; error?: string }> {
+  const found = await findOutpassById(outpassId, blockHint ? getBlockDbName(blockHint) : undefined);
+  const existingLocal = getLocalOutpasses().find(r => r.outpassId === outpassId);
+  const target = found?.outpass || existingLocal;
+  const blockDbName = found?.blockDbName || (target?.blockDbName || getBlockDbName(target?.hostelBlock || rcUser.hostelBlock));
+
   const decidedAt = new Date().toISOString();
   const newStatus: OutpassStatus = decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
-
   const rcDecision = {
     decision,
     rcId: rcUser.uniqueId,
@@ -569,57 +783,67 @@ export async function rcReviewOutpass(
     decidedAt
   };
 
-  // 1. Optimistic update in local cache (0ms)
-  let updatedReq: OutpassRequest | undefined;
-  const local = getLocalRequests().map(r => {
-    if (r.outpassId === outpassId) {
-      updatedReq = { ...r, status: newStatus, rcDecision, updatedAt: decidedAt };
-      return updatedReq;
-    }
-    return r;
-  });
-  localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(local));
+  const patch = {
+    status: newStatus,
+    rcDecision,
+    qrValid: decision === 'APPROVED',
+    updatedAt: decidedAt
+  };
 
-  if (updatedReq) {
-    notifyLocalSync(updatedReq);
-  }
-
-  // 2. Commit to Firestore
   try {
-    await setDoc(doc(db, 'requests', outpassId), {
-      status: newStatus,
-      rcDecision,
-      updatedAt: decidedAt
-    }, { merge: true });
+    await setDoc(doc(db, blockDbName, outpassId), patch, { merge: true });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `requests/${outpassId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `${blockDbName}/${outpassId}`);
+    return { success: false, error: 'Failed to update RC decision in hostel block database.' };
   }
 
-  // 3. Update centralized registry for instant push to students & gatekeepers
-  if (updatedReq) {
-    try {
-      await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-        outpassesMap: {
-          [outpassId]: updatedReq
-        },
-        lastUpdated: decidedAt
-      }, { merge: true });
+  if (target) {
+    const updated: OutpassRequest = { ...target, ...patch };
+    saveLocalOutpass(updated);
 
-      if (updatedReq.hostelBlock) {
-        const blockKey = normalizeId(updatedReq.hostelBlock);
-        await setDoc(doc(db, 'system_config', `block_${blockKey}`), {
-          outpassesMap: {
-            [outpassId]: updatedReq
-          },
-          lastUpdated: decidedAt
-        }, { merge: true });
-      }
-    } catch {
-      // Non-blocking
-    }
+    // Sync approval status to linked `hostel_<mess_name>` entries
+    const messDbName = target.messDbName || getMessDbName(target.messName, target.hostelBlock);
+    const outpassDates = generateDateRangeList(target.departureDateTime, target.returnDateTime);
+    const dates = outpassDates.length > 0 ? outpassDates : [target.departureDateTime.slice(0, 10)];
+
+    await Promise.all(
+      dates.map(async date => {
+        const entryId = `${date}_${normalizeId(target.studentRegNo)}`;
+        const isPresent = decision === 'REJECTED' ? true : (target.messPresence === 'PRESENT');
+        try {
+          await setDoc(
+            doc(db, messDbName, entryId),
+            {
+              entryId,
+              domsId: outpassId,
+              date,
+              studentRegNo: target.studentRegNo,
+              studentName: target.studentName,
+              branch: target.branch || 'General',
+              hostelBlock: target.hostelBlock,
+              roomNumber: target.roomNumber,
+              messName: target.messName || getDefaultMessForBlock(target.hostelBlock),
+              messDbName,
+              status: isPresent ? 'PRESENT' : 'ABSENT',
+              breakfast: isPresent,
+              lunch: isPresent,
+              dinner: isPresent,
+              rcApproved: decision === 'APPROVED',
+              source: 'OUTPASS',
+              updatedAt: decidedAt
+            },
+            { merge: true }
+          );
+        } catch {
+          // Non-fatal mess sync warning
+        }
+      })
+    );
   }
 
-  // 4. Background audit log
+  broadcastSync('OUTPASS');
+  broadcastSync('MESS');
+
   recordAuditLog({
     eventId: `LOG_RC_${outpassId}_${Date.now()}`,
     outpassId,
@@ -628,302 +852,546 @@ export async function rcReviewOutpass(
     actorName: rcUser.name,
     actorId: rcUser.uniqueId,
     timestamp: decidedAt,
-    remarks: `${decision} by RC. Parent Call Verified: ${parentCallVerified ? 'YES' : 'NO'}. Remarks: ${remarks}`,
+    remarks: `${decision} in ${blockDbName}. QR Valid: ${decision === 'APPROVED' ? 'YES' : 'NO'}. Remarks: ${remarks}`,
     academicYear: getAcademicYear()
   }).catch(() => {});
 
-  return true;
+  return { success: true };
 }
 
 /**
- * Gatekeeper Action: Log Campus Departure (Check-Out)
+ * Executive Warden Endorsement (updates `hostel_<block_name>/{outpassId}`)
+ */
+export async function ewEndorseOutpass(
+  outpassId: string,
+  decision: 'APPROVED' | 'REJECTED',
+  remarks: string,
+  ewUser: UserProfile,
+  blockHint?: string
+): Promise<boolean> {
+  const found = await findOutpassById(outpassId, blockHint ? getBlockDbName(blockHint) : undefined);
+  const target = found?.outpass || getLocalOutpasses().find(r => r.outpassId === outpassId);
+  const blockDbName = found?.blockDbName || (target?.blockDbName || getBlockDbName(target?.hostelBlock));
+  const decidedAt = new Date().toISOString();
+
+  const ewDecision = {
+    decision,
+    ewId: ewUser.uniqueId,
+    ewName: ewUser.name,
+    remarks: remarks || (decision === 'APPROVED' ? 'Endorsed by Executive Warden' : 'Declined by Executive Warden'),
+    decidedAt
+  };
+
+  try {
+    await setDoc(
+      doc(db, blockDbName, outpassId),
+      { ewDecision, updatedAt: decidedAt },
+      { merge: true }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `${blockDbName}/${outpassId}`);
+    return false;
+  }
+
+  if (target) {
+    saveLocalOutpass({ ...target, ewDecision, updatedAt: decidedAt });
+  }
+
+  broadcastSync('OUTPASS');
+  return true;
+}
+
+// =========================================================================
+// DATABASE #2: hostel_<mess_name> (DAILY MESS HEADCOUNT & PRESENCE LIST)
+// Shared by: Mess Supervisor Portal & RC Portal
+// =========================================================================
+
+export async function upsertMessPresenceEntry(
+  entry: Omit<MessHeadcountEntry, 'entryId' | 'messDbName' | 'updatedAt'>
+): Promise<{ success: boolean; entry?: MessHeadcountEntry; error?: string }> {
+  const messName = entry.messName || getDefaultMessForBlock(entry.hostelBlock);
+  const messDbName = getMessDbName(messName, entry.hostelBlock);
+  const entryId = `${entry.date}_${normalizeId(entry.studentRegNo)}`;
+  const now = new Date().toISOString();
+
+  const fullEntry: MessHeadcountEntry = {
+    ...entry,
+    entryId,
+    messName,
+    messDbName,
+    updatedAt: now
+  };
+
+  const cleanPayload = Object.fromEntries(
+    Object.entries(fullEntry).filter(([, v]) => v !== undefined)
+  ) as MessHeadcountEntry;
+
+  try {
+    await setDoc(doc(db, messDbName, entryId), cleanPayload, { merge: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `${messDbName}/${entryId}`);
+    return { success: false, error: 'Failed to save mess presence record.' };
+  }
+
+  saveLocalMessEntry(cleanPayload);
+  broadcastSync('MESS');
+  return { success: true, entry: cleanPayload };
+}
+
+export function subscribeToMessDatabase(
+  messName: string,
+  callback: (entries: MessHeadcountEntry[]) => void
+): () => void {
+  const messDbName = getMessDbName(messName);
+  callback(getLocalMessEntries().filter(e => e.messDbName === messDbName));
+
+  try {
+    return onSnapshot(
+      query(collection(db, messDbName), limit(500)),
+      snap => {
+        const list = snap.docs
+          .map(d => d.data() as MessHeadcountEntry)
+          .filter(e => e && e.date && e.studentRegNo);
+        list.sort((a, b) => b.date.localeCompare(a.date) || a.studentName.localeCompare(b.studentName));
+        list.forEach(saveLocalMessEntry);
+        callback(list);
+      },
+      err => {
+        handleFirestoreError(err, OperationType.GET, messDbName);
+      }
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, messDbName);
+    return () => {};
+  }
+}
+
+export function subscribeToAllMessDatabases(
+  callback: (entries: MessHeadcountEntry[]) => void
+): () => void {
+  const perMess = new Map<string, MessHeadcountEntry[]>();
+  const emit = () => {
+    const dedup = new Map<string, MessHeadcountEntry>();
+    perMess.forEach(list => {
+      list.forEach(item => dedup.set(`${item.messDbName}:${item.entryId}`, item));
+    });
+    const merged = Array.from(dedup.values()).sort(
+      (a, b) => b.date.localeCompare(a.date) || a.studentName.localeCompare(b.studentName)
+    );
+    writeLocalArray(LOCAL_MESS_KEY, merged);
+    callback(merged);
+  };
+
+  callback(getLocalMessEntries());
+
+  const unsubs: Array<() => void> = [];
+  HOSTEL_MESSES.forEach(mess => {
+    const dbName = getMessDbName(mess);
+    try {
+      const unsub = onSnapshot(
+        query(collection(db, dbName), limit(400)),
+        snap => {
+          const list = snap.docs
+            .map(d => d.data() as MessHeadcountEntry)
+            .filter(e => e && e.date && e.studentRegNo);
+          perMess.set(dbName, list);
+          emit();
+        },
+        err => {
+          handleFirestoreError(err, OperationType.GET, dbName);
+        }
+      );
+      unsubs.push(unsub);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, dbName);
+    }
+  });
+
+  return () => unsubs.forEach(u => u());
+}
+
+// =========================================================================
+// DATABASE #3: log_student (GATEKEEPER TWICE-SCANNABLE QR MOVEMENT LOG)
+// Exact Rule:
+//   - Valid IF AND ONLY IF RC approved the outpass (`rcDecision.decision === 'APPROVED'`).
+//   - 1st scan: records EXACT leaving timestamp in `log_student/{domsId}`.
+//   - 2nd scan: records EXACT arriving timestamp in `log_student/{domsId}`.
+//   - 3rd+ scan: REJECTED (already scanned twice).
+// =========================================================================
+
+export interface QrScanResult {
+  success: boolean;
+  code:
+    | 'FIRST_SCAN_DEPARTURE'
+    | 'SECOND_SCAN_RETURN'
+    | 'NOT_FOUND'
+    | 'NOT_RC_APPROVED'
+    | 'QR_EXHAUSTED'
+    | 'INVALID_PAYLOAD'
+    | 'TOKEN_MISMATCH'
+    | 'ERROR';
+  message: string;
+  log?: StudentLogEntry;
+  outpass?: OutpassRequest;
+}
+
+export async function processQrGateScan(
+  rawQrInput: string,
+  gatekeeperUser: UserProfile,
+  securityNote?: string
+): Promise<QrScanResult> {
+  const trimmed = (rawQrInput || '').trim();
+  if (!trimmed) {
+    return {
+      success: false,
+      code: 'INVALID_PAYLOAD',
+      message: 'QR code payload or DOMS-ID is empty.'
+    };
+  }
+
+  let domsId = trimmed;
+  let tokenFromQr: string | undefined;
+  let blockDbHint: string | undefined;
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      domsId = (parsed.domsId || parsed.outpassId || '').trim();
+      tokenFromQr = parsed.token || parsed.verificationToken;
+      blockDbHint = parsed.blockDbName || (parsed.hostelBlock ? getBlockDbName(parsed.hostelBlock) : undefined);
+    } catch {
+      return {
+        success: false,
+        code: 'INVALID_PAYLOAD',
+        message: 'Could not read QR data. Please scan a valid DOMS-MIT e-Outpass QR code.'
+      };
+    }
+  }
+
+  if (!domsId) {
+    return {
+      success: false,
+      code: 'INVALID_PAYLOAD',
+      message: 'QR code does not contain a valid DOMS-ID.'
+    };
+  }
+
+  // 1. Retrieve authoritative outpass record from `hostel_<block_name>`
+  const found = await findOutpassById(domsId, blockDbHint);
+  if (!found) {
+    return {
+      success: false,
+      code: 'NOT_FOUND',
+      message: `No outpass found with DOMS-ID "${domsId}" in any hostel block database.`
+    };
+  }
+
+  const { outpass, blockDbName } = found;
+
+  // Verify token if QR carried one
+  if (tokenFromQr && outpass.verificationToken && tokenFromQr !== outpass.verificationToken) {
+    return {
+      success: false,
+      code: 'TOKEN_MISMATCH',
+      message: `Security Alert: Verification token mismatch for ${domsId}. Pass rejected.`,
+      outpass
+    };
+  }
+
+  // 2. CRITICAL RULE: QR is valid IF AND ONLY IF RC approved the outpass!
+  if (!isOutpassQrApprovedByRC(outpass)) {
+    const statusText =
+      outpass.status === 'REJECTED'
+        ? 'REJECTED by Resident Counsellor'
+        : 'PENDING Resident Counsellor (RC) Approval';
+    return {
+      success: false,
+      code: 'NOT_RC_APPROVED',
+      message: `INVALID QR: ${domsId} (${outpass.studentName}) is ${statusText}. Gate scan is ONLY permitted after RC approval.`,
+      outpass
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const gatePost = gatekeeperUser.gateLocation || 'Main Gate (GST Road)';
+
+  // 3. Check `log_student/{domsId}` for existing scan count
+  let existingLog: StudentLogEntry | null = null;
+  try {
+    const logSnap = await getDoc(doc(db, STUDENT_LOG_DB_NAME, domsId));
+    if (logSnap.exists()) {
+      existingLog = logSnap.data() as StudentLogEntry;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `${STUDENT_LOG_DB_NAME}/${domsId}`);
+  }
+
+  // SCAN #1: Student Leaving Hostel
+  if (!existingLog) {
+    const logEntry: StudentLogEntry = {
+      domsId,
+      outpassId: domsId,
+      blockDbName,
+      hostelBlock: outpass.hostelBlock,
+      studentRegNo: outpass.studentRegNo,
+      studentName: outpass.studentName,
+      branch: outpass.branch || 'General',
+      roomNumber: outpass.roomNumber,
+      verificationToken: outpass.verificationToken,
+      rcApprovedAt: outpass.rcDecision?.decidedAt || outpass.updatedAt,
+      rcApprovedBy: outpass.rcDecision?.rcName || 'Resident Counsellor',
+      scanCount: 1,
+      leavingDateTime: nowIso, // Exact 1st QR scan timestamp!
+      leavingGatePost: gatePost,
+      leavingGatekeeperId: gatekeeperUser.uniqueId,
+      leavingGatekeeperName: gatekeeperUser.name,
+      plannedLeavingDateTime: outpass.departureDateTime,
+      plannedArrivingDateTime: outpass.returnDateTime,
+      status: 'LEFT_HOSTEL',
+      updatedAt: nowIso
+    };
+
+    const gateLogs = {
+      ...outpass.gateLogs,
+      departedAt: nowIso,
+      departedGatekeeperId: gatekeeperUser.uniqueId,
+      departedGatekeeperName: gatekeeperUser.name,
+      departedGatePost: gatePost,
+      securityNote: securityNote || 'Scan 1/2: Verified exit at gate'
+    };
+
+    try {
+      await setDoc(doc(db, STUDENT_LOG_DB_NAME, domsId), logEntry);
+      await setDoc(
+        doc(db, blockDbName, domsId),
+        {
+          status: 'OUT_OF_CAMPUS',
+          qrScanCount: 1,
+          qrValid: true,
+          gateLogs,
+          updatedAt: nowIso
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `${STUDENT_LOG_DB_NAME}/${domsId}`);
+      return {
+        success: false,
+        code: 'ERROR',
+        message: 'Failed to write departure scan to log_student database.'
+      };
+    }
+
+    const updatedOutpass: OutpassRequest = {
+      ...outpass,
+      status: 'OUT_OF_CAMPUS',
+      qrScanCount: 1,
+      qrValid: true,
+      gateLogs,
+      updatedAt: nowIso
+    };
+    saveLocalStudentLog(logEntry);
+    saveLocalOutpass(updatedOutpass);
+    broadcastSync('LOG');
+    broadcastSync('OUTPASS');
+
+    recordAuditLog({
+      eventId: `LOG_SCAN1_${domsId}_${Date.now()}`,
+      outpassId: domsId,
+      action: 'QR_SCAN_1_DEPARTURE',
+      actorRole: 'GATEKEEPER',
+      actorName: gatekeeperUser.name,
+      actorId: gatekeeperUser.uniqueId,
+      timestamp: nowIso,
+      remarks: `1st QR Scan logged in log_student. Exact leaving time: ${nowIso}`,
+      academicYear: getAcademicYear()
+    }).catch(() => {});
+
+    return {
+      success: true,
+      code: 'FIRST_SCAN_DEPARTURE',
+      message: `SCAN 1/2 VERIFIED — EXIT LOGGED: ${outpass.studentName} (${outpass.studentRegNo}) left hostel at ${new Date(nowIso).toLocaleString('en-IN')}. 1 return scan remaining.`,
+      log: logEntry,
+      outpass: updatedOutpass
+    };
+  }
+
+  // SCAN #2: Student Arriving Back to Hostel
+  if (existingLog.scanCount === 1) {
+    const isLate = new Date(nowIso).getTime() > new Date(outpass.returnDateTime).getTime();
+    const updatedLog: StudentLogEntry = {
+      ...existingLog,
+      scanCount: 2,
+      arrivingDateTime: nowIso, // Exact 2nd QR scan timestamp!
+      arrivingGatePost: gatePost,
+      arrivingGatekeeperId: gatekeeperUser.uniqueId,
+      arrivingGatekeeperName: gatekeeperUser.name,
+      isLate,
+      status: 'RETURNED_HOSTEL',
+      updatedAt: nowIso
+    };
+
+    const gateLogs = {
+      ...outpass.gateLogs,
+      returnedAt: nowIso,
+      returnedGatekeeperId: gatekeeperUser.uniqueId,
+      returnedGatekeeperName: gatekeeperUser.name,
+      returnedGatePost: gatePost,
+      isLate,
+      securityNote: securityNote || (isLate ? 'Scan 2/2: Returned after planned curfew' : 'Scan 2/2: Returned on time')
+    };
+
+    try {
+      await setDoc(doc(db, STUDENT_LOG_DB_NAME, domsId), updatedLog);
+      await setDoc(
+        doc(db, blockDbName, domsId),
+        {
+          status: 'RETURNED_TO_CAMPUS',
+          qrScanCount: 2,
+          qrValid: false, // Exhausted after 2 scans!
+          gateLogs,
+          updatedAt: nowIso
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `${STUDENT_LOG_DB_NAME}/${domsId}`);
+      return {
+        success: false,
+        code: 'ERROR',
+        message: 'Failed to update return scan in log_student database.'
+      };
+    }
+
+    const updatedOutpass: OutpassRequest = {
+      ...outpass,
+      status: 'RETURNED_TO_CAMPUS',
+      qrScanCount: 2,
+      qrValid: false,
+      gateLogs,
+      updatedAt: nowIso
+    };
+    saveLocalStudentLog(updatedLog);
+    saveLocalOutpass(updatedOutpass);
+    broadcastSync('LOG');
+    broadcastSync('OUTPASS');
+
+    recordAuditLog({
+      eventId: `LOG_SCAN2_${domsId}_${Date.now()}`,
+      outpassId: domsId,
+      action: 'QR_SCAN_2_RETURN',
+      actorRole: 'GATEKEEPER',
+      actorName: gatekeeperUser.name,
+      actorId: gatekeeperUser.uniqueId,
+      timestamp: nowIso,
+      remarks: `2nd QR Scan logged in log_student. Exact arriving time: ${nowIso}. Late: ${isLate ? 'YES' : 'NO'}`,
+      academicYear: getAcademicYear()
+    }).catch(() => {});
+
+    return {
+      success: true,
+      code: 'SECOND_SCAN_RETURN',
+      message: `SCAN 2/2 VERIFIED — RETURN LOGGED: ${outpass.studentName} (${outpass.studentRegNo}) arrived back at ${new Date(nowIso).toLocaleString('en-IN')}. ${isLate ? '(Late Return Flagged)' : '(On Time)'} Pass is now closed.`,
+      log: updatedLog,
+      outpass: updatedOutpass
+    };
+  }
+
+  // SCAN #3+: EXHAUSTED — Strictly rejected!
+  return {
+    success: false,
+    code: 'QR_EXHAUSTED',
+    message: `QR EXPIRED: ${domsId} (${outpass.studentName}) has already been scanned TWICE (Exit: ${new Date(existingLog.leavingDateTime).toLocaleString('en-IN')}, Return: ${existingLog.arrivingDateTime ? new Date(existingLog.arrivingDateTime).toLocaleString('en-IN') : 'Completed'}).`,
+    log: existingLog,
+    outpass
+  };
+}
+
+/**
+ * Convenience wrappers routed through `processQrGateScan` and `log_student`
  */
 export async function gateLogDeparture(
   outpassId: string,
   gatekeeperUser: UserProfile,
   securityNote?: string
 ): Promise<boolean> {
-  const timestamp = new Date().toISOString();
-  const gateLogs = {
-    departedAt: timestamp,
-    departedGatekeeperId: gatekeeperUser.uniqueId,
-    departedGatekeeperName: gatekeeperUser.name,
-    departedGatePost: gatekeeperUser.gateLocation || 'Main Gate',
-    securityNote: securityNote || 'Passed security check at gate'
-  };
-
-  let updatedReq: OutpassRequest | undefined;
-  const local = getLocalRequests().map(r => {
-    if (r.outpassId === outpassId) {
-      updatedReq = {
-        ...r,
-        status: 'OUT_OF_CAMPUS' as const,
-        gateLogs: {
-          ...r.gateLogs,
-          ...gateLogs
-        },
-        updatedAt: timestamp
-      };
-      return updatedReq;
-    }
-    return r;
-  });
-  localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(local));
-
-  if (updatedReq) {
-    notifyLocalSync(updatedReq);
-  }
-
-  try {
-    await setDoc(doc(db, 'requests', outpassId), {
-      status: 'OUT_OF_CAMPUS',
-      gateLogs: updatedReq?.gateLogs || gateLogs,
-      updatedAt: timestamp
-    }, { merge: true });
-
-    if (updatedReq) {
-      await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-        outpassesMap: {
-          [outpassId]: updatedReq
-        },
-        lastUpdated: timestamp
-      }, { merge: true });
-
-      if (updatedReq.hostelBlock) {
-        const blockKey = normalizeId(updatedReq.hostelBlock);
-        await setDoc(doc(db, 'system_config', `block_${blockKey}`), {
-          outpassesMap: {
-            [outpassId]: updatedReq
-          },
-          lastUpdated: timestamp
-        }, { merge: true });
-      }
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `requests/${outpassId}`);
-  }
-
-  recordAuditLog({
-    eventId: `LOG_GATE_OUT_${outpassId}_${Date.now()}`,
-    outpassId,
-    action: 'GATE_CAMPUS_EXIT',
-    actorRole: 'GATEKEEPER',
-    actorName: gatekeeperUser.name,
-    actorId: gatekeeperUser.uniqueId,
-    timestamp,
-    remarks: `Student exited campus through ${gatekeeperUser.gateLocation || 'Main Gate'}. Note: ${securityNote || 'None'}`,
-    academicYear: getAcademicYear()
-  }).catch(() => {});
-
-  return true;
+  const res = await processQrGateScan(outpassId, gatekeeperUser, securityNote);
+  return res.success;
 }
 
-/**
- * Gatekeeper Action: Log Campus Return (Check-In)
- */
 export async function gateLogReturn(
   outpassId: string,
   gatekeeperUser: UserProfile,
-  expectedReturnTime: string,
+  _expectedReturnTime?: string,
   securityNote?: string
 ): Promise<{ success: boolean; isLate: boolean }> {
-  const timestamp = new Date().toISOString();
-  const actualReturn = new Date(timestamp).getTime();
-  const expectedReturn = new Date(expectedReturnTime).getTime();
-  const isLate = actualReturn > expectedReturn;
-
-  let updatedReq: OutpassRequest | undefined;
-  const local = getLocalRequests().map(r => {
-    if (r.outpassId === outpassId) {
-      const updatedLogs = {
-        ...r.gateLogs,
-        returnedAt: timestamp,
-        returnedGatekeeperId: gatekeeperUser.uniqueId,
-        returnedGatekeeperName: gatekeeperUser.name,
-        returnedGatePost: gatekeeperUser.gateLocation || 'Main Gate',
-        isLate,
-        securityNote: securityNote || (isLate ? 'Returned past expected curfew' : 'Returned on time')
-      };
-      updatedReq = {
-        ...r,
-        status: 'RETURNED_TO_CAMPUS' as const,
-        gateLogs: updatedLogs,
-        updatedAt: timestamp
-      };
-      return updatedReq;
-    }
-    return r;
-  });
-  localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(local));
-
-  if (updatedReq) {
-    notifyLocalSync(updatedReq);
-  }
-
-  try {
-    await setDoc(doc(db, 'requests', outpassId), {
-      status: 'RETURNED_TO_CAMPUS',
-      gateLogs: updatedReq?.gateLogs,
-      updatedAt: timestamp
-    }, { merge: true });
-
-    if (updatedReq) {
-      await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-        outpassesMap: {
-          [outpassId]: updatedReq
-        },
-        lastUpdated: timestamp
-      }, { merge: true });
-
-      if (updatedReq.hostelBlock) {
-        const blockKey = normalizeId(updatedReq.hostelBlock);
-        await setDoc(doc(db, 'system_config', `block_${blockKey}`), {
-          outpassesMap: {
-            [outpassId]: updatedReq
-          },
-          lastUpdated: timestamp
-        }, { merge: true });
-      }
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `requests/${outpassId}`);
-  }
-
-  recordAuditLog({
-    eventId: `LOG_GATE_IN_${outpassId}_${Date.now()}`,
-    outpassId,
-    action: 'GATE_CAMPUS_ENTRY',
-    actorRole: 'GATEKEEPER',
-    actorName: gatekeeperUser.name,
-    actorId: gatekeeperUser.uniqueId,
-    timestamp,
-    remarks: `Student returned to campus. Is Late: ${isLate ? 'YES (OVERDUE)' : 'NO (ON TIME)'}. Note: ${securityNote || 'Normal entry'}`,
-    academicYear: getAcademicYear()
-  }).catch(() => {});
-
-  return { success: true, isLate };
+  const res = await processQrGateScan(outpassId, gatekeeperUser, securityNote);
+  return { success: res.success, isLate: Boolean(res.log?.isLate) };
 }
 
-/**
- * Executive Warden Action: Sanction or Decline Outpass / Medical Holiday
- */
-export async function ewEndorseOutpass(
-  outpassId: string,
-  decision: 'APPROVED' | 'REJECTED',
-  remarks: string,
-  ewUser: UserProfile
-): Promise<boolean> {
-  const decidedAt = new Date().toISOString();
-  const newStatus: OutpassStatus = decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
-
-  const ewDecision = {
-    decision,
-    ewId: ewUser.uniqueId,
-    ewName: ewUser.name,
-    remarks: remarks || (decision === 'APPROVED' ? 'Sanctioned by Executive Warden' : 'Declined by Executive Warden'),
-    decidedAt
-  };
-
-  let updatedReq: OutpassRequest | undefined;
-  const local = getLocalRequests().map(r => {
-    if (r.outpassId === outpassId) {
-      updatedReq = { ...r, status: newStatus, ewDecision, updatedAt: decidedAt };
-      return updatedReq;
-    }
-    return r;
-  });
-  localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(local));
-
-  if (updatedReq) {
-    notifyLocalSync(updatedReq);
-  }
+export function subscribeToStudentLogs(
+  callback: (logs: StudentLogEntry[]) => void
+): () => void {
+  callback(getLocalStudentLogs());
 
   try {
-    await setDoc(doc(db, 'requests', outpassId), {
-      status: newStatus,
-      ewDecision,
-      updatedAt: decidedAt
-    }, { merge: true });
-
-    if (updatedReq) {
-      await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-        outpassesMap: {
-          [outpassId]: updatedReq
-        },
-        lastUpdated: decidedAt
-      }, { merge: true });
-
-      if (updatedReq.hostelBlock) {
-        const blockKey = normalizeId(updatedReq.hostelBlock);
-        await setDoc(doc(db, 'system_config', `block_${blockKey}`), {
-          outpassesMap: {
-            [outpassId]: updatedReq
-          },
-          lastUpdated: decidedAt
-        }, { merge: true });
+    return onSnapshot(
+      query(collection(db, STUDENT_LOG_DB_NAME), limit(400)),
+      snap => {
+        const list = snap.docs
+          .map(d => d.data() as StudentLogEntry)
+          .filter(l => l && l.domsId);
+        list.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+        writeLocalArray(LOCAL_STUDENT_LOGS_KEY, list);
+        callback(list);
+      },
+      err => {
+        handleFirestoreError(err, OperationType.GET, STUDENT_LOG_DB_NAME);
       }
-    }
+    );
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `requests/${outpassId}`);
+    handleFirestoreError(err, OperationType.GET, STUDENT_LOG_DB_NAME);
+    return () => {};
   }
-
-  recordAuditLog({
-    eventId: `LOG_EW_${outpassId}_${Date.now()}`,
-    outpassId,
-    action: `EW_${decision}`,
-    actorRole: 'EW',
-    actorName: ewUser.name,
-    actorId: ewUser.uniqueId,
-    timestamp: decidedAt,
-    remarks: `Sanctioned by Executive Warden. Remarks: ${remarks}`,
-    academicYear: getAcademicYear()
-  }).catch(() => {});
-
-  return true;
 }
 
-/**
- * Record immutable audit log for 20-year preservation
- */
-export async function recordAuditLog(entry: AuditLogEntry) {
+// =========================================================================
+// AUDIT LOGS (EMPTY INITIALLY — APPEND ONLY)
+// =========================================================================
+export async function recordAuditLog(entry: AuditLogEntry): Promise<void> {
   try {
     await setDoc(doc(db, 'audit_logs', entry.eventId), entry);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `audit_logs/${entry.eventId}`);
-  }
-
-  try {
-    const raw = localStorage.getItem(LOCAL_AUDIT_KEY);
-    const list: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
-    list.unshift(entry);
-    localStorage.setItem(LOCAL_AUDIT_KEY, JSON.stringify(list.slice(0, 500)));
   } catch {
-    // Ignore cache error
+    // Non-fatal background audit write
   }
+  const existing = readLocalArray<AuditLogEntry>(LOCAL_AUDIT_KEY);
+  existing.unshift(entry);
+  writeLocalArray(LOCAL_AUDIT_KEY, existing.slice(0, 500));
 }
 
-/**
- * Fetch Audit Logs for EW / Hostel Office
- */
 export async function getAuditLogs(): Promise<AuditLogEntry[]> {
   try {
-    const raw = localStorage.getItem(LOCAL_AUDIT_KEY);
-    return raw ? JSON.parse(raw) : [];
+    const snap = await getDocs(query(collection(db, 'audit_logs'), limit(200)));
+    const logs = snap.docs.map(d => d.data() as AuditLogEntry);
+    logs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    if (logs.length > 0) return logs;
   } catch {
-    return [];
+    // Fallback to local
   }
+  return readLocalArray<AuditLogEntry>(LOCAL_AUDIT_KEY);
 }
 
-/**
- * Low-latency audio chime synthesizer using Web Audio API
- */
-export function playNotificationChime() {
+// =========================================================================
+// AUDIO CHIME
+// =========================================================================
+export function playNotificationChime(): void {
   if (typeof window === 'undefined') return;
   try {
-    const AudioContextClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioContextClass =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioContextClass) return;
     const ctx = new AudioContextClass();
-
     const playTone = (freq: number, start: number, duration: number) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -937,47 +1405,29 @@ export function playNotificationChime() {
       osc.start(ctx.currentTime + start);
       osc.stop(ctx.currentTime + start + duration);
     };
-
-    playTone(587.33, 0, 0.15); // D5
-    playTone(880.00, 0.12, 0.25); // A5
+    playTone(587.33, 0, 0.15);
+    playTone(880.0, 0.12, 0.25);
   } catch {
-    // Audio context may be muted or restricted before user gesture
+    // Ignore audio gesture restrictions
   }
 }
 
 // =========================================================================
-// EXECUTIVE WARDEN STATISTICAL AGGREGATION ENGINE
+// EXECUTIVE WARDEN STATISTICS (PURELY DERIVED FROM ACTUAL DB RECORDS)
+// Zero hardcoded fake capacities or seeded counts!
 // =========================================================================
+export const BASELINE_BLOCK_CAPACITIES: Record<string, number> = HOSTEL_BLOCKS.reduce(
+  (acc, b) => ({ ...acc, [b]: 0 }),
+  {} as Record<string, number>
+);
+export const TOTAL_CAMPUS_CAPACITY = 0;
 
-export const BASELINE_BLOCK_CAPACITIES: Record<string, number> = {
-  'Marutham': 120,
-  'Thamirabarani': 110,
-  'Kaveri': 105,
-  'Vaigai': 95,
-  'Amaravathi': 85,
-  'Bhavani': 80,
-  'Ponni': 75,
-  'Ganga': 90,
-  'Kurinji': 70,
-  'Orchid': 65,
-  'NRI Hostel': 55
-};
-
-export const TOTAL_CAMPUS_CAPACITY = Object.values(BASELINE_BLOCK_CAPACITIES).reduce((acc, v) => acc + v, 0); // 950 inmates
-
-/**
- * Computes Executive Warden summary metrics strictly distinguishing:
- * - Native place: approved unused vs exited (verified gate departure) vs returned
- * - Medical leave: approved unused vs exited/currently away vs returned
- * - Hostel status: registered, verified present, verified away, approved unused, unverified
- * Note: Does NOT expose diagnoses or medical notes.
- */
 export function getEWSummaryStats(
   requests: OutpassRequest[],
   blockFilter: string = 'ALL',
-  dateRange?: { start?: string; end?: string }
+  dateRange?: { start?: string; end?: string },
+  registeredStudents: UserProfile[] = []
 ): EWDashboardSummary {
-  // 1. Filter requests by block and date if provided
   let filtered = requests;
   if (blockFilter !== 'ALL') {
     filtered = filtered.filter(r => r.hostelBlock === blockFilter);
@@ -991,78 +1441,58 @@ export function getEWSummaryStats(
     filtered = filtered.filter(r => new Date(r.departureDateTime).getTime() <= e);
   }
 
-  // A. Students at Native Place
-  // Count students whose approved outpass indicates native-place travel
   const nativeRequests = filtered.filter(r => isNativePlaceRequest(r));
   const nativeApprovedUnused = nativeRequests.filter(
-    r => r.status === 'APPROVED' && (!r.gateLogs || !r.gateLogs.departedAt)
+    r => r.status === 'APPROVED' && !r.gateLogs?.departedAt
   ).length;
   const nativeCurrentlyAway = nativeRequests.filter(
     r => r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)
   ).length;
-  const nativeReturned = nativeRequests.filter(
-    r => r.status === 'RETURNED_TO_CAMPUS'
-  ).length;
-  const nativeTotalApproved = nativeApprovedUnused + nativeCurrentlyAway;
+  const nativeReturned = nativeRequests.filter(r => r.status === 'RETURNED_TO_CAMPUS').length;
 
-  // B. Medical-Leave Outpasses
-  // Sanitization-related operational workflow: approved unused vs away vs returned
   const medicalApprovedReqs = filtered.filter(r => isApprovedMedicalRequest(r));
   const medicalApprovedUnused = medicalApprovedReqs.filter(
-    r => r.status === 'APPROVED' && (!r.gateLogs || !r.gateLogs.departedAt)
+    r => r.status === 'APPROVED' && !r.gateLogs?.departedAt
   ).length;
   const medicalCurrentlyAway = medicalApprovedReqs.filter(
     r => r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)
   ).length;
-  const medicalReturned = medicalApprovedReqs.filter(
-    r => r.status === 'RETURNED_TO_CAMPUS'
-  ).length;
-  const medicalTotalApproved = medicalApprovedUnused + medicalCurrentlyAway;
+  const medicalReturned = medicalApprovedReqs.filter(r => r.status === 'RETURNED_TO_CAMPUS').length;
 
-  // C. Current Hostel Status
-  // Registered capacity for filtered block or whole campus
-  const totalRegistered = blockFilter !== 'ALL'
-    ? (BASELINE_BLOCK_CAPACITIES[blockFilter] || 80)
-    : TOTAL_CAMPUS_CAPACITY;
+  const matchingStudents =
+    blockFilter !== 'ALL'
+      ? registeredStudents.filter(s => s.hostelBlock === blockFilter)
+      : registeredStudents;
+  const totalRegistered = matchingStudents.length;
 
-  // Currently away verified by gate departure
   const allVerifiedAway = filtered.filter(
     r => r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)
   ).length;
-
-  // Approved but unused outpasses (student still physically in hostel)
   const allApprovedUnused = filtered.filter(
-    r => r.status === 'APPROVED' && (!r.gateLogs || !r.gateLogs.departedAt)
+    r => r.status === 'APPROVED' && !r.gateLogs?.departedAt
   ).length;
-
-  // Verified present = registered minus verified away
   const currentlyPresent = Math.max(0, totalRegistered - allVerifiedAway);
-
-  // Unverified count: Outpasses marked pending or without clear gate timestamps
   const unverifiedCount = filtered.filter(
     r => r.status === 'PENDING_RC' || (r.status === 'OUT_OF_CAMPUS' && !r.gateLogs?.departedAt)
   ).length;
+  const presencePercentage =
+    totalRegistered > 0
+      ? Number(((currentlyPresent / totalRegistered) * 100).toFixed(1))
+      : 0;
 
-  const presencePercentage = Number(((currentlyPresent / Math.max(1, totalRegistered)) * 100).toFixed(1));
-
-  // Block breakdown matrix
-  const blockBreakdown: Record<string, {
-    registered: number;
-    present: number;
-    away: number;
-    approvedUnused: number;
-    nativeAway: number;
-    medicalAway: number;
-  }> = {};
-
+  const blockBreakdown: EWDashboardSummary['blockBreakdown'] = {};
   HOSTEL_BLOCKS.forEach(b => {
-    const reg = BASELINE_BLOCK_CAPACITIES[b] || 80;
+    const reg = registeredStudents.filter(s => s.hostelBlock === b).length;
     const bReqs = requests.filter(r => r.hostelBlock === b);
     const bAway = bReqs.filter(r => r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)).length;
     const bPresent = Math.max(0, reg - bAway);
-    const bAppUnused = bReqs.filter(r => r.status === 'APPROVED' && (!r.gateLogs || !r.gateLogs.departedAt)).length;
-    const bNatAway = bReqs.filter(r => isNativePlaceRequest(r) && r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)).length;
-    const bMedAway = bReqs.filter(r => isApprovedMedicalRequest(r) && r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)).length;
+    const bAppUnused = bReqs.filter(r => r.status === 'APPROVED' && !r.gateLogs?.departedAt).length;
+    const bNatAway = bReqs.filter(
+      r => isNativePlaceRequest(r) && r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)
+    ).length;
+    const bMedAway = bReqs.filter(
+      r => isApprovedMedicalRequest(r) && r.status === 'OUT_OF_CAMPUS' && Boolean(r.gateLogs?.departedAt)
+    ).length;
 
     blockBreakdown[b] = {
       registered: reg,
@@ -1079,13 +1509,13 @@ export function getEWSummaryStats(
       approvedUnused: nativeApprovedUnused,
       currentlyAway: nativeCurrentlyAway,
       returned: nativeReturned,
-      totalApproved: nativeTotalApproved
+      totalApproved: nativeApprovedUnused + nativeCurrentlyAway
     },
     medicalLeave: {
       approvedUnused: medicalApprovedUnused,
       currentlyAway: medicalCurrentlyAway,
       returned: medicalReturned,
-      totalApproved: medicalTotalApproved
+      totalApproved: medicalApprovedUnused + medicalCurrentlyAway
     },
     hostelStatus: {
       totalRegistered,
@@ -1094,225 +1524,103 @@ export function getEWSummaryStats(
       approvedUnused: allApprovedUnused,
       unverifiedCount,
       presencePercentage,
-      isEstimated: true // Explicitly flagged as estimate based on verified gate records
+      isEstimated: true
     },
     blockBreakdown,
     lastUpdated: new Date().toISOString()
   };
 }
 
-/**
- * Returns privacy-sanitized drill-down records for sanitation operations.
- * CRITICAL PRIVACY PROTECTION:
- * Strips out diseaseType, medicalDetails, clinical notes, and prescription flags.
- * Exposes strictly minimum operational fields: student name, reg no, block, room, departure/return dates, status.
- */
 export function getSanitizedOperationalSanitationRecords(
   requests: OutpassRequest[],
   blockFilter: string = 'ALL'
 ): OperationalSanitationRecord[] {
-  const filtered = requests.filter(r => {
-    if (blockFilter !== 'ALL' && r.hostelBlock !== blockFilter) return false;
-    return isApprovedMedicalRequest(r);
-  });
-
-  return filtered.map(r => {
-    let gateStatus: OperationalSanitationRecord['gateStatus'] = 'PENDING';
-    if (r.status === 'APPROVED' && (!r.gateLogs || !r.gateLogs.departedAt)) {
-      gateStatus = 'APPROVED_NOT_DEPARTED';
-    } else if (r.status === 'OUT_OF_CAMPUS') {
-      gateStatus = 'CURRENTLY_AWAY';
-    } else if (r.status === 'RETURNED_TO_CAMPUS') {
-      gateStatus = 'RETURNED';
-    }
-
-    return {
-      outpassId: r.outpassId,
-      studentName: r.studentName,
-      studentRegNo: r.studentRegNo,
-      hostelBlock: r.hostelBlock,
-      roomNumber: r.roomNumber,
-      departureDateTime: r.departureDateTime,
-      returnDateTime: r.returnDateTime,
-      status: r.status,
-      gateStatus,
-      departedAt: r.gateLogs?.departedAt,
-      returnedAt: r.gateLogs?.returnedAt,
-      emergencyContact: r.parentPhone || r.studentPhone,
-      updatedAt: r.updatedAt
-    };
-  });
+  return requests
+    .filter(r => (blockFilter === 'ALL' || r.hostelBlock === blockFilter) && isApprovedMedicalRequest(r))
+    .map(r => {
+      let gateStatus: OperationalSanitationRecord['gateStatus'] = 'PENDING';
+      if (r.status === 'APPROVED' && !r.gateLogs?.departedAt) {
+        gateStatus = 'APPROVED_NOT_DEPARTED';
+      } else if (r.status === 'OUT_OF_CAMPUS') {
+        gateStatus = 'CURRENTLY_AWAY';
+      } else if (r.status === 'RETURNED_TO_CAMPUS') {
+        gateStatus = 'RETURNED';
+      }
+      return {
+        outpassId: r.outpassId,
+        studentName: r.studentName,
+        studentRegNo: r.studentRegNo,
+        hostelBlock: r.hostelBlock,
+        roomNumber: r.roomNumber,
+        departureDateTime: r.departureDateTime,
+        returnDateTime: r.returnDateTime,
+        status: r.status,
+        gateStatus,
+        departedAt: r.gateLogs?.departedAt,
+        returnedAt: r.gateLogs?.returnedAt,
+        emergencyContact: r.parentPhone || r.studentPhone,
+        updatedAt: r.updatedAt
+      };
+    });
 }
 
 // =========================================================================
-// HOLIDAY HOSTEL OCCUPANCY & MESS COUNT MODULE
+// HOLIDAY PERIODS & DECLARATIONS (Synced with `hostel_<mess_name>`)
 // =========================================================================
+export const DEFAULT_HOLIDAY_PERIODS: HolidayPeriod[] = [];
 
-export const DEFAULT_HOLIDAY_PERIODS: HolidayPeriod[] = [
-  {
-    id: 'deepavali-2026',
-    name: 'Deepavali Festival Vacation 2026',
-    startDate: '2026-11-06',
-    endDate: '2026-11-12',
-    submissionDeadline: '2026-11-04T18:00:00.000Z',
-    academicYear: '2026-2027',
-    description: 'Mandatory declaration for hostel stay and mess catering arrangements during Deepavali vacation break.',
-    isActive: true
-  },
-  {
-    id: 'winter-break-2026',
-    name: 'Semester Winter Vacation 2026',
-    startDate: '2026-12-18',
-    endDate: '2027-01-03',
-    submissionDeadline: '2026-12-15T18:00:00.000Z',
-    academicYear: '2026-2027',
-    description: 'End-semester winter holidays and hostel mess operation planning window.',
-    isActive: true
-  },
-  {
-    id: 'pongal-2027',
-    name: 'Pongal Festival Holidays 2027',
-    startDate: '2027-01-13',
-    endDate: '2027-01-19',
-    submissionDeadline: '2027-01-11T18:00:00.000Z',
-    academicYear: '2026-2027',
-    description: 'Tamil harvest festival holiday break mess headcount schedule.',
-    isActive: true
-  }
-];
-
-export function getLocalHolidayPeriods(): HolidayPeriod[] {
-  if (typeof localStorage === 'undefined') return DEFAULT_HOLIDAY_PERIODS;
-  try {
-    const raw = localStorage.getItem(LOCAL_HOLIDAY_PERIODS_KEY);
-    return raw ? JSON.parse(raw) : DEFAULT_HOLIDAY_PERIODS;
-  } catch {
-    return DEFAULT_HOLIDAY_PERIODS;
-  }
-}
-
-export function saveLocalHolidayPeriods(periods: HolidayPeriod[]) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(LOCAL_HOLIDAY_PERIODS_KEY, JSON.stringify(periods));
-  } catch {
-    // Ignore
-  }
-}
-
-export function getLocalHolidayDeclarations(): HolidayDeclaration[] {
-  if (typeof localStorage === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(LOCAL_HOLIDAY_DECLARATIONS_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-export function saveLocalHolidayDeclaration(dec: HolidayDeclaration) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const list = getLocalHolidayDeclarations().filter(d => d.id !== dec.id);
-    list.unshift(dec);
-    localStorage.setItem(LOCAL_HOLIDAY_DECLARATIONS_KEY, JSON.stringify(list));
-  } catch {
-    // Ignore
-  }
-}
-
-/**
- * Fetch active holiday periods from Firestore or local fallback
- */
 export async function getHolidayPeriods(): Promise<HolidayPeriod[]> {
   try {
-    const snap = await getDoc(doc(db, 'system_config', 'holiday_periods'));
-    if (snap.exists()) {
-      const data = snap.data();
-      if (Array.isArray(data.periods) && data.periods.length > 0) {
-        saveLocalHolidayPeriods(data.periods);
-        return data.periods;
-      }
-    }
-  } catch {
-    // Fallback to local
-  }
-  return getLocalHolidayPeriods();
-}
-
-/**
- * Fetch a single holiday period by ID
- */
-export async function getHolidayPeriodById(periodId: string): Promise<HolidayPeriod | null> {
-  const periods = await getHolidayPeriods();
-  return periods.find(p => p.id === periodId) || null;
-}
-
-/**
- * Fetch existing declaration for a specific student and holiday period.
- * Ensures student can view and update their own existing declaration.
- */
-export async function getStudentHolidayDeclaration(
-  studentRegNo: string,
-  periodId: string
-): Promise<HolidayDeclaration | null> {
-  const cleanRegNo = normalizeId(studentRegNo);
-  const declarationId = `DEC_${periodId}_${cleanRegNo}`;
-
-  // 1. Direct Firestore fetch
-  try {
-    const snap = await getDoc(doc(db, 'holiday_declarations', declarationId));
-    if (snap.exists()) {
-      const dec = snap.data() as HolidayDeclaration;
-      saveLocalHolidayDeclaration(dec);
-      return dec;
-    }
-  } catch {
-    // Fallback to local cache
-  }
-
-  // 2. Check local cache
-  const local = getLocalHolidayDeclarations().find(d => d.id === declarationId);
-  return local || null;
-}
-
-/**
- * Fetch all declarations for a holiday period (for Mess Staff & EW).
- */
-export async function getAllHolidayDeclarations(periodId: string): Promise<HolidayDeclaration[]> {
-  // 1. Check system_config partition
-  try {
-    const snap = await getDoc(doc(db, 'system_config', `holiday_declarations_${periodId}`));
-    if (snap.exists()) {
-      const data = snap.data();
-      if (data.declarationsMap) {
-        const list = Object.values(data.declarationsMap) as HolidayDeclaration[];
-        list.forEach(d => saveLocalHolidayDeclaration(d));
-        return list;
-      }
+    const snap = await getDocs(collection(db, 'holiday_periods'));
+    const list = snap.docs.map(d => d.data() as HolidayPeriod);
+    if (list.length > 0) {
+      writeLocalArray(LOCAL_HOLIDAY_PERIODS_KEY, list);
+      return list;
     }
   } catch {
     // Fallback
   }
-
-  // 2. Local cache fallback
-  return getLocalHolidayDeclarations().filter(d => d.periodId === periodId);
+  return readLocalArray<HolidayPeriod>(LOCAL_HOLIDAY_PERIODS_KEY);
 }
 
-/**
- * Submits or Updates a student's holiday hostel & mess declaration.
- * - Prevents duplicate declarations (strictly unique per student + period)
- * - Updates existing declaration rather than duplicating
- * - Validates submission deadline
- * - Validates date bounds within holiday period
- * - Logs audit action
- */
+export async function createHolidayPeriod(period: HolidayPeriod): Promise<void> {
+  try {
+    await setDoc(doc(db, 'holiday_periods', period.id), period);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `holiday_periods/${period.id}`);
+  }
+  const existing = readLocalArray<HolidayPeriod>(LOCAL_HOLIDAY_PERIODS_KEY).filter(
+    p => p.id !== period.id
+  );
+  existing.unshift(period);
+  writeLocalArray(LOCAL_HOLIDAY_PERIODS_KEY, existing);
+}
+
+export async function getStudentHolidayDeclaration(
+  studentRegNo: string,
+  periodId: string
+): Promise<HolidayDeclaration | null> {
+  const declarationId = `DEC_${periodId}_${normalizeId(studentRegNo)}`;
+  try {
+    const snap = await getDoc(doc(db, 'holiday_declarations', declarationId));
+    if (snap.exists()) return snap.data() as HolidayDeclaration;
+  } catch {
+    // Fallback
+  }
+  return (
+    readLocalArray<HolidayDeclaration>(LOCAL_HOLIDAY_DECLARATIONS_KEY).find(
+      d => d.id === declarationId
+    ) || null
+  );
+}
+
 export async function submitHolidayDeclaration(
-  declarationData: {
+  data: {
     studentId: string;
     studentRegNo: string;
     studentName: string;
     hostelBlock: string;
+    messName?: string;
     roomNumber: string;
     periodId: string;
     stayingInHostel: boolean;
@@ -1322,144 +1630,100 @@ export async function submitHolidayDeclaration(
   },
   actorUser: UserProfile
 ): Promise<{ success: boolean; declaration?: HolidayDeclaration; error?: string }> {
-  const cleanRegNo = normalizeId(declarationData.studentRegNo);
-  if (!cleanRegNo) {
-    return { success: false, error: 'A valid student register number is required.' };
-  }
-
-  // 1. Validate Period
-  const period = await getHolidayPeriodById(declarationData.periodId);
-  if (!period) {
-    return { success: false, error: 'Selected holiday period is invalid or not found.' };
-  }
-
-  // 2. Deadline Check (unless EW/Admin)
-  if (actorUser.role === 'STUDENT') {
-    const deadlineTime = new Date(period.submissionDeadline).getTime();
-    if (Date.now() > deadlineTime) {
-      return { 
-        success: false, 
-        error: `Submission deadline (${new Date(period.submissionDeadline).toLocaleString('en-IN')}) for this holiday period has passed. Please contact the Executive Warden office for manual accommodation permits.` 
-      };
-    }
-  }
-
-  // 3. Date Bounds Validation
-  const periodStart = new Date(period.startDate).getTime();
-  const periodEnd = new Date(period.endDate).getTime();
-
-  if (declarationData.stayingInHostel) {
-    if (!declarationData.presenceDates || declarationData.presenceDates.length === 0) {
-      return { success: false, error: 'Please select at least one expected date of presence in the hostel.' };
-    }
-
-    for (const d of declarationData.presenceDates) {
-      const t = new Date(d).getTime();
-      if (t < periodStart || t > periodEnd) {
-        return { success: false, error: `Presence date ${d} falls outside the holiday period (${period.startDate} to ${period.endDate}).` };
-      }
-    }
-  }
-
-  const declarationId = `DEC_${declarationData.periodId}_${cleanRegNo}`;
+  const cleanReg = normalizeId(data.studentRegNo);
+  const messName = data.messName || actorUser.messName || getDefaultMessForBlock(data.hostelBlock);
   const now = new Date().toISOString();
+  const declarationId = `DEC_${data.periodId}_${cleanReg}`;
 
-  // Check for existing declaration to preserve original submittedAt timestamp
-  const existing = await getStudentHolidayDeclaration(declarationData.studentRegNo, declarationData.periodId);
-  const isUpdate = Boolean(existing);
-
-  const cleanDeclaration: HolidayDeclaration = {
+  const dec: HolidayDeclaration = {
     id: declarationId,
-    studentId: declarationData.studentId,
-    studentRegNo: declarationData.studentRegNo.trim(),
-    studentName: declarationData.studentName.trim(),
-    hostelBlock: declarationData.hostelBlock.trim(),
-    roomNumber: declarationData.roomNumber.trim(),
-    periodId: declarationData.periodId,
-    stayingInHostel: declarationData.stayingInHostel,
-    presenceDates: declarationData.stayingInHostel ? declarationData.presenceDates.sort() : [],
-    mealsByDate: declarationData.stayingInHostel ? declarationData.mealsByDate : {},
-    operationalNotes: declarationData.operationalNotes ? declarationData.operationalNotes.trim().slice(0, 300) : '',
-    submittedAt: existing?.submittedAt || now,
+    studentId: data.studentId,
+    studentRegNo: data.studentRegNo,
+    studentName: data.studentName,
+    hostelBlock: data.hostelBlock,
+    messName,
+    roomNumber: data.roomNumber,
+    periodId: data.periodId,
+    stayingInHostel: data.stayingInHostel,
+    presenceDates: data.stayingInHostel ? [...data.presenceDates].sort() : [],
+    mealsByDate: data.stayingInHostel ? data.mealsByDate : {},
+    operationalNotes: data.operationalNotes || '',
+    submittedAt: now,
     updatedAt: now,
-    academicYear: period.academicYear || getAcademicYear()
+    academicYear: getAcademicYear()
   };
 
-  // 4. Save to Local Cache (0ms)
-  saveLocalHolidayDeclaration(cleanDeclaration);
-
-  // 5. Commit to Firestore
   try {
-    await setDoc(doc(db, 'holiday_declarations', declarationId), cleanDeclaration, { merge: true });
-    
-    // Centralized partition for instant aggregate reads
-    await setDoc(doc(db, 'system_config', `holiday_declarations_${period.id}`), {
-      periodId: period.id,
-      declarationsMap: {
-        [declarationId]: cleanDeclaration
-      },
-      lastUpdated: now
-    }, { merge: true });
+    await setDoc(doc(db, 'holiday_declarations', declarationId), dec, { merge: true });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `holiday_declarations/${declarationId}`);
   }
 
-  // 6. Record Audit Log
-  recordAuditLog({
-    eventId: `LOG_HOLIDAY_${declarationId}_${Date.now()}`,
-    outpassId: declarationId,
-    action: isUpdate ? 'HOLIDAY_DECLARATION_UPDATED' : 'HOLIDAY_DECLARATION_SUBMITTED',
-    actorRole: actorUser.role,
-    actorName: actorUser.name,
-    actorId: actorUser.uniqueId,
-    timestamp: now,
-    remarks: `${isUpdate ? 'Updated' : 'Submitted'} holiday presence declaration for ${period.name}. Staying: ${cleanDeclaration.stayingInHostel ? 'YES' : 'NO'}. Dates: ${cleanDeclaration.presenceDates.length} days.`,
-    academicYear: cleanDeclaration.academicYear
-  }).catch(() => {});
-
-  return { success: true, declaration: cleanDeclaration };
-}
-
-/**
- * Generates dates list between start and end (inclusive)
- */
-export function generateDateRangeList(startDateStr: string, endDateStr: string): string[] {
-  const dates: string[] = [];
-  const current = new Date(startDateStr);
-  const end = new Date(endDateStr);
-
-  while (current <= end) {
-    dates.push(current.toISOString().split('T')[0]);
-    current.setDate(current.getDate() + 1);
+  // Also mirror daily meal status directly into `hostel_<mess_name>`
+  if (data.stayingInHostel) {
+    await Promise.all(
+      dec.presenceDates.map(date => {
+        const meals = dec.mealsByDate[date] || { breakfast: true, lunch: true, dinner: true };
+        return upsertMessPresenceEntry({
+          date,
+          studentRegNo: dec.studentRegNo,
+          studentName: dec.studentName,
+          branch: actorUser.branch || 'General',
+          hostelBlock: dec.hostelBlock,
+          roomNumber: dec.roomNumber,
+          messName,
+          status: 'PRESENT',
+          breakfast: meals.breakfast,
+          lunch: meals.lunch,
+          dinner: meals.dinner,
+          source: 'HOLIDAY_DECLARATION',
+          notes: dec.operationalNotes
+        });
+      })
+    );
   }
-  return dates;
+
+  const local = readLocalArray<HolidayDeclaration>(LOCAL_HOLIDAY_DECLARATIONS_KEY).filter(
+    d => d.id !== declarationId
+  );
+  local.unshift(dec);
+  writeLocalArray(LOCAL_HOLIDAY_DECLARATIONS_KEY, local);
+  broadcastSync('MESS');
+
+  return { success: true, declaration: dec };
 }
 
-/**
- * Computes Mess Planning Report for authorized staff:
- * - Expected students staying per date
- * - Expected breakfast, lunch, and dinner counts
- * - Breakdown by hostel block
- * - Submission rate & list of non-respondents (WITHOUT assuming non-respondents are absent or present)
- * - Reporting period and disclaimer
- */
 export async function calculateMessPlanningReport(
-  periodId: string,
-  allStudentsList?: UserProfile[]
+  periodId: string
 ): Promise<MessPlanningReport> {
-  const period = await getHolidayPeriodById(periodId) || DEFAULT_HOLIDAY_PERIODS[0];
-  const declarations = await getAllHolidayDeclarations(period.id);
-  const allUsers = allStudentsList || getLocalUsers();
-  const registeredStudents = allUsers.filter(u => u.role === 'STUDENT');
+  const periods = await getHolidayPeriods();
+  const period = periods.find(p => p.id === periodId) || {
+    id: periodId,
+    name: 'No Period Defined',
+    startDate: new Date().toISOString().slice(0, 10),
+    endDate: new Date().toISOString().slice(0, 10),
+    submissionDeadline: new Date().toISOString(),
+    academicYear: getAcademicYear(),
+    isActive: true
+  };
 
-  const totalRegisteredStudents = Math.max(registeredStudents.length, TOTAL_CAMPUS_CAPACITY);
-  const totalSubmissions = declarations.length;
-  const submissionRate = Number(((totalSubmissions / Math.max(1, registeredStudents.length)) * 100).toFixed(1));
+  const students = await getAllRegisteredStudents();
+  const decls: HolidayDeclaration[] = [];
+  try {
+    const snap = await getDocs(collection(db, 'holiday_declarations'));
+    snap.docs.forEach(d => {
+      const dec = d.data() as HolidayDeclaration;
+      if (dec.periodId === period.id) decls.push(dec);
+    });
+  } catch {
+    readLocalArray<HolidayDeclaration>(LOCAL_HOLIDAY_DECLARATIONS_KEY)
+      .filter(d => d.periodId === period.id)
+      .forEach(d => decls.push(d));
+  }
 
-  // Identify non-respondents without assuming they are absent or present
-  const respondedRegNos = new Set(declarations.map(d => normalizeId(d.studentRegNo)));
-  const nonRespondents = registeredStudents
-    .filter(s => !respondedRegNos.has(normalizeId(s.uniqueId)))
+  const responded = new Set(decls.map(d => normalizeId(d.studentRegNo)));
+  const nonRespondents = students
+    .filter(s => !responded.has(normalizeId(s.uniqueId)))
     .map(s => ({
       studentRegNo: s.uniqueId,
       studentName: s.name,
@@ -1467,57 +1731,44 @@ export async function calculateMessPlanningReport(
       roomNumber: s.roomNumber || 'N/A'
     }));
 
-  // Daily aggregations across the period
-  const dateList = generateDateRangeList(period.startDate, period.endDate);
-  const dailyReports: MessDailyReport[] = dateList.map(date => {
+  const dates = generateDateRangeList(period.startDate, period.endDate);
+  const dailyReports: MessDailyReport[] = dates.map(date => {
     let expectedOccupancy = 0;
     let breakfastCount = 0;
     let lunchCount = 0;
     let dinnerCount = 0;
-
-    const blockBreakdown: Record<string, {
-      occupancy: number;
-      breakfast: number;
-      lunch: number;
-      dinner: number;
-    }> = {};
-
+    const blockBreakdown: MessDailyReport['blockBreakdown'] = {};
     HOSTEL_BLOCKS.forEach(b => {
       blockBreakdown[b] = { occupancy: 0, breakfast: 0, lunch: 0, dinner: 0 };
     });
 
-    declarations.forEach(dec => {
+    decls.forEach(dec => {
       if (dec.stayingInHostel && dec.presenceDates.includes(date)) {
         expectedOccupancy++;
-        const meals = dec.mealsByDate[date];
-        const hasBreakfast = meals ? Boolean(meals.breakfast) : true;
-        const hasLunch = meals ? Boolean(meals.lunch) : true;
-        const hasDinner = meals ? Boolean(meals.dinner) : true;
-
-        if (hasBreakfast) breakfastCount++;
-        if (hasLunch) lunchCount++;
-        if (hasDinner) dinnerCount++;
-
-        const block = dec.hostelBlock || 'Marutham';
-        if (!blockBreakdown[block]) {
-          blockBreakdown[block] = { occupancy: 0, breakfast: 0, lunch: 0, dinner: 0 };
+        const meals = dec.mealsByDate[date] || { breakfast: true, lunch: true, dinner: true };
+        if (meals.breakfast) breakfastCount++;
+        if (meals.lunch) lunchCount++;
+        if (meals.dinner) dinnerCount++;
+        const b = dec.hostelBlock || HOSTEL_BLOCKS[0];
+        if (!blockBreakdown[b]) {
+          blockBreakdown[b] = { occupancy: 0, breakfast: 0, lunch: 0, dinner: 0 };
         }
-        blockBreakdown[block].occupancy++;
-        if (hasBreakfast) blockBreakdown[block].breakfast++;
-        if (hasLunch) blockBreakdown[block].lunch++;
-        if (hasDinner) blockBreakdown[block].dinner++;
+        blockBreakdown[b].occupancy++;
+        if (meals.breakfast) blockBreakdown[b].breakfast++;
+        if (meals.lunch) blockBreakdown[b].lunch++;
+        if (meals.dinner) blockBreakdown[b].dinner++;
       }
     });
 
-    return {
-      date,
-      expectedOccupancy,
-      breakfastCount,
-      lunchCount,
-      dinnerCount,
-      blockBreakdown
-    };
+    return { date, expectedOccupancy, breakfastCount, lunchCount, dinnerCount, blockBreakdown };
   });
+
+  const totalSubmissions = decls.length;
+  const totalRegisteredStudents = students.length;
+  const submissionRate =
+    totalRegisteredStudents > 0
+      ? Number(((totalSubmissions / totalRegisteredStudents) * 100).toFixed(1))
+      : 0;
 
   return {
     period,
@@ -1528,521 +1779,7 @@ export async function calculateMessPlanningReport(
     nonRespondentsCount: nonRespondents.length,
     nonRespondents,
     dailyReports,
-    disclaimer: 'Official Planning Estimates: Aggregate mess counts and occupancy figures are calculated strictly from submitted student declarations. Students who have not yet responded are tracked as pending and are NOT assumed to be either present or absent.'
+    disclaimer:
+      'Derived strictly from appended declarations and live hostel_<mess_name> records. Zero mock or pre-seeded entries.'
   };
 }
-
-/**
- * Seed initial demo data safely ONCE to ensure all devices see instant baseline data
- */
-export async function seedInitialDemoData(): Promise<void> {
-  const seedUsers: UserProfile[] = [
-    {
-      id: 'USR_2026503040',
-      uniqueId: '2026503040',
-      role: 'STUDENT',
-      name: 'Vibin Appachi',
-      email: 'vibin.2026503040@annauniv.edu',
-      phone: '9363622865',
-      parentPhone: '9363622865',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '6206',
-      branch: 'Computer Science & Engineering (CSE)',
-      year: 'I',
-      password: 'password123',
-      createdAt: '2026-10-23T16:00:00.000Z'
-    },
-    {
-      id: 'USR_2022506042',
-      uniqueId: '2022506042',
-      role: 'STUDENT',
-      name: 'K. Vigneshwaran',
-      email: 'vignesh.2022506042@annauniv.edu',
-      phone: '+91 98401 23456',
-      hostelBlock: 'Marutham',
-      roomNumber: '204',
-      branch: 'Artificial Intelligence & Data Science (AI&DS)',
-      year: 'III',
-      parentPhone: '+91 94441 98765',
-      guardianName: 'K. Karunakaran (Father)',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_2023504018',
-      uniqueId: '2023504018',
-      role: 'STUDENT',
-      name: 'Ananya R.',
-      email: 'ananya.2023504018@annauniv.edu',
-      phone: '+91 97910 54321',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '312',
-      branch: 'Computer Science & Engineering (CSE)',
-      year: 'II',
-      parentPhone: '+91 98840 87654',
-      guardianName: 'R. Raghuram (Father)',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_2024508012',
-      uniqueId: '2024508012',
-      role: 'STUDENT',
-      name: 'M. Naveen Kumar',
-      email: 'naveen.2024508012@annauniv.edu',
-      phone: '+91 94433 11223',
-      hostelBlock: 'Kaveri',
-      roomNumber: '108',
-      branch: 'Information Technology (IT)',
-      year: 'II',
-      parentPhone: '+91 94433 99887',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_2024509033',
-      uniqueId: '2024509033',
-      role: 'STUDENT',
-      name: 'P. Priya Dharshini',
-      email: 'priya.2024509033@annauniv.edu',
-      phone: '+91 98765 43219',
-      hostelBlock: 'Amaravathi',
-      roomNumber: '402',
-      branch: 'Electronics & Communication Engineering (ECE)',
-      year: 'II',
-      parentPhone: '+91 98765 11111',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_RC-983',
-      uniqueId: 'RC-983',
-      role: 'RC',
-      name: 'Robert',
-      email: 'robert.rc@mitindia.edu',
-      phone: '9876543210',
-      hostelBlock: 'Thamirabarani',
-      designation: 'Resident Counsellor (Thamirabarani Block)',
-      password: 'password123',
-      createdAt: '2026-10-23T16:00:00.000Z'
-    },
-    {
-      id: 'USR_RC-MANICKAM',
-      uniqueId: 'RC-MANICKAM',
-      role: 'RC',
-      name: 'Dr. R. Manickam',
-      email: 'rc.manickam@mitindia.edu',
-      phone: '+91 98410 77889',
-      hostelBlock: 'Marutham',
-      designation: 'Resident Counsellor (Marutham Block)',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_EW-WARDEN-01',
-      uniqueId: 'EW-WARDEN-01',
-      role: 'EW',
-      name: 'Prof. Dr. S. K. Sundaramoorthy',
-      email: 'ew.warden@mitindia.edu',
-      phone: '+91 94440 11223',
-      designation: 'Executive Warden, MIT Hostels',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_SEC-GATE-01',
-      uniqueId: 'SEC-GATE-01',
-      role: 'GATEKEEPER',
-      name: 'M. Selvam',
-      email: 'security.main@mitindia.edu',
-      phone: '+91 91234 56789',
-      gateLocation: 'Main Gate (GST Road)',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    },
-    {
-      id: 'USR_MESS-CHEF-01',
-      uniqueId: 'MESS-CHEF-01',
-      role: 'MESS_STAFF',
-      name: 'K. Arumugam (Hostel Mess Supervisor)',
-      email: 'mess.supervisor@mitindia.edu',
-      phone: '+91 94445 67890',
-      designation: 'Hostel Mess Supervisor & Catering Head',
-      password: 'password123',
-      createdAt: '2024-08-01T08:00:00.000Z'
-    }
-  ];
-
-  for (const u of seedUsers) {
-    saveLocalUser(u);
-  }
-
-  // Pre-seed realistic outpasses covering:
-  // - Native Place: Approved (not exited), Exited (currently away), Returned
-  // - Medical Leave: Approved (not exited), Exited (currently away), Returned
-  const sampleRequests: OutpassRequest[] = [
-    // 1. Native Place - Currently Away (Verified gate departure)
-    {
-      outpassId: 'OP-2026-1042',
-      studentId: 'USR_2026503040',
-      studentName: 'Vibin Appachi',
-      studentRegNo: '2026503040',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '6206',
-      branch: 'Computer Science & Engineering (CSE)',
-      year: 'I',
-      studentPhone: '9363622865',
-      parentPhone: '9363622865',
-      destination: 'Madurai (Native Place)',
-      visitAddress: '12 Koodal Nagar, Madurai',
-      purpose: 'Family visit to native place',
-      category: 'NATIVE',
-      isNativePlace: true,
-      proposedDays: 3,
-      departureDateTime: '2026-10-25T10:00:00.000Z',
-      returnDateTime: '2026-10-28T18:00:00.000Z',
-      status: 'OUT_OF_CAMPUS',
-      gateLogs: {
-        departedAt: '2026-10-25T10:15:00.000Z',
-        departedGatekeeperId: 'SEC-GATE-01',
-        departedGatekeeperName: 'M. Selvam',
-        departedGatePost: 'Main Gate (GST Road)',
-        securityNote: 'Exited through Main Gate with valid luggage'
-      },
-      rcDecision: {
-        decision: 'APPROVED',
-        rcId: 'RC-983',
-        rcName: 'Robert',
-        remarks: 'Parent call verified',
-        parentCallVerified: true,
-        decidedAt: '2026-10-24T18:00:00.000Z'
-      },
-      verificationToken: 'TOKEN-NAT-1042',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-24T14:00:00.000Z',
-      updatedAt: '2026-10-25T10:15:00.000Z'
-    },
-    // 2. Native Place - Approved Unused (Not exited yet)
-    {
-      outpassId: 'OP-2026-1088',
-      studentId: 'USR_2022506042',
-      studentName: 'K. Vigneshwaran',
-      studentRegNo: '2022506042',
-      hostelBlock: 'Marutham',
-      roomNumber: '204',
-      branch: 'Artificial Intelligence & Data Science (AI&DS)',
-      year: 'III',
-      studentPhone: '+91 98401 23456',
-      parentPhone: '+91 94441 98765',
-      destination: 'Coimbatore (Hometown)',
-      visitAddress: '45 Gandhipuram, Coimbatore',
-      purpose: 'Visiting parents at native hometown',
-      category: 'NATIVE',
-      isNativePlace: true,
-      proposedDays: 4,
-      departureDateTime: '2026-10-28T06:00:00.000Z',
-      returnDateTime: '2026-11-01T20:00:00.000Z',
-      status: 'APPROVED',
-      rcDecision: {
-        decision: 'APPROVED',
-        rcId: 'RC-MANICKAM',
-        rcName: 'Dr. R. Manickam',
-        remarks: 'Approved for native travel',
-        parentCallVerified: true,
-        decidedAt: '2026-10-27T08:30:00.000Z'
-      },
-      verificationToken: 'TOKEN-NAT-1088',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-26T19:00:00.000Z',
-      updatedAt: '2026-10-27T08:30:00.000Z'
-    },
-    // 3. Native Place - Returned to Campus
-    {
-      outpassId: 'OP-2026-0955',
-      studentId: 'USR_2024508012',
-      studentName: 'M. Naveen Kumar',
-      studentRegNo: '2024508012',
-      hostelBlock: 'Kaveri',
-      roomNumber: '108',
-      branch: 'Information Technology (IT)',
-      year: 'II',
-      studentPhone: '+91 94433 11223',
-      parentPhone: '+91 94433 99887',
-      destination: 'Salem (Native Place)',
-      visitAddress: '7 Fairlands, Salem',
-      purpose: 'Family wedding at native town',
-      category: 'NATIVE',
-      isNativePlace: true,
-      proposedDays: 2,
-      departureDateTime: '2026-10-20T08:00:00.000Z',
-      returnDateTime: '2026-10-22T20:00:00.000Z',
-      status: 'RETURNED_TO_CAMPUS',
-      gateLogs: {
-        departedAt: '2026-10-20T08:30:00.000Z',
-        departedGatekeeperId: 'SEC-GATE-01',
-        departedGatekeeperName: 'M. Selvam',
-        returnedAt: '2026-10-22T19:15:00.000Z',
-        returnedGatekeeperId: 'SEC-GATE-01',
-        returnedGatekeeperName: 'M. Selvam',
-        isLate: false,
-        securityNote: 'Returned on time'
-      },
-      verificationToken: 'TOKEN-NAT-0955',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-19T10:00:00.000Z',
-      updatedAt: '2026-10-22T19:15:00.000Z'
-    },
-    // 4. Medical Leave - Currently Away (Exited campus for home recovery)
-    {
-      outpassId: 'OP-2026-2201',
-      studentId: 'USR_2023504018',
-      studentName: 'Ananya R.',
-      studentRegNo: '2023504018',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '312',
-      branch: 'Computer Science & Engineering (CSE)',
-      year: 'II',
-      studentPhone: '+91 97910 54321',
-      parentPhone: '+91 98840 87654',
-      destination: 'Tiruchirappalli',
-      visitAddress: 'Thillai Nagar, Trichy',
-      purpose: 'Medical home rest as advised by physician',
-      category: 'MEDICAL',
-      isMedicalLeave: true,
-      diseaseType: 'Viral Fever / High Temperature',
-      medicalDetails: {
-        diseaseType: 'Viral Fever / High Temperature',
-        hospitalClinic: 'MIT Health Centre & Dr. Mehta',
-        doctorName: 'Dr. S. Revathi',
-        bedRestDays: 5,
-        symptoms: 'Fever 102F and chills',
-        prescriptionUploaded: true
-      },
-      proposedDays: 5,
-      departureDateTime: '2026-10-24T12:00:00.000Z',
-      returnDateTime: '2026-10-29T18:00:00.000Z',
-      status: 'OUT_OF_CAMPUS',
-      gateLogs: {
-        departedAt: '2026-10-24T12:45:00.000Z',
-        departedGatekeeperId: 'SEC-GATE-01',
-        departedGatekeeperName: 'M. Selvam',
-        departedGatePost: 'Main Gate (GST Road)',
-        securityNote: 'Medical escort provided by guardian'
-      },
-      rcDecision: {
-        decision: 'APPROVED',
-        rcId: 'RC-983',
-        rcName: 'Robert',
-        remarks: 'Medical certificate verified',
-        parentCallVerified: true,
-        decidedAt: '2026-10-24T11:00:00.000Z'
-      },
-      verificationToken: 'TOKEN-MED-2201',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-24T09:00:00.000Z',
-      updatedAt: '2026-10-24T12:45:00.000Z'
-    },
-    // 5. Medical Leave - Approved Unused (Sanctioned, preparing to depart)
-    {
-      outpassId: 'OP-2026-2244',
-      studentId: 'USR_2024509033',
-      studentName: 'P. Priya Dharshini',
-      studentRegNo: '2024509033',
-      hostelBlock: 'Amaravathi',
-      roomNumber: '402',
-      branch: 'Electronics & Communication Engineering (ECE)',
-      year: 'II',
-      studentPhone: '+91 98765 43219',
-      parentPhone: '+91 98765 11111',
-      destination: 'Vellore',
-      visitAddress: 'Katpadi, Vellore',
-      purpose: 'Orthopedic sprain recovery at home',
-      category: 'MEDICAL',
-      isMedicalLeave: true,
-      diseaseType: 'Orthopedic / Fracture / Ligament Tear',
-      medicalDetails: {
-        diseaseType: 'Orthopedic / Fracture / Ligament Tear',
-        hospitalClinic: 'Apollo Speciality Hospitals',
-        doctorName: 'Dr. K. Balaji',
-        bedRestDays: 7,
-        prescriptionUploaded: true
-      },
-      proposedDays: 7,
-      departureDateTime: '2026-10-27T18:00:00.000Z',
-      returnDateTime: '2026-11-03T18:00:00.000Z',
-      status: 'APPROVED',
-      rcDecision: {
-        decision: 'APPROVED',
-        rcId: 'RC-MANICKAM',
-        rcName: 'Dr. R. Manickam',
-        remarks: 'Approved on medical recommendation',
-        parentCallVerified: true,
-        decidedAt: '2026-10-27T10:00:00.000Z'
-      },
-      verificationToken: 'TOKEN-MED-2244',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-27T07:00:00.000Z',
-      updatedAt: '2026-10-27T10:00:00.000Z'
-    },
-    // 6. Medical Leave - Returned Safely
-    {
-      outpassId: 'OP-2026-2180',
-      studentId: 'USR_2026503040',
-      studentName: 'Vibin Appachi',
-      studentRegNo: '2026503040',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '6206',
-      branch: 'Computer Science & Engineering (CSE)',
-      year: 'I',
-      studentPhone: '9363622865',
-      parentPhone: '9363622865',
-      destination: 'Madurai',
-      visitAddress: 'Koodal nagar',
-      purpose: 'Viral fever recovery',
-      category: 'MEDICAL',
-      isMedicalLeave: true,
-      diseaseType: 'Viral Fever / High Temperature',
-      medicalDetails: {
-        diseaseType: 'Viral Fever / High Temperature',
-        hospitalClinic: 'MIT Health Centre'
-      },
-      proposedDays: 3,
-      departureDateTime: '2026-10-18T10:00:00.000Z',
-      returnDateTime: '2026-10-21T18:00:00.000Z',
-      status: 'RETURNED_TO_CAMPUS',
-      gateLogs: {
-        departedAt: '2026-10-18T10:30:00.000Z',
-        departedGatekeeperId: 'SEC-GATE-01',
-        returnedAt: '2026-10-21T17:40:00.000Z',
-        returnedGatekeeperId: 'SEC-GATE-01',
-        isLate: false
-      },
-      verificationToken: 'TOKEN-MED-2180',
-      academicYear: '2026-2027',
-      createdAt: '2026-10-18T08:00:00.000Z',
-      updatedAt: '2026-10-21T17:40:00.000Z'
-    }
-  ];
-
-  for (const r of sampleRequests) {
-    saveLocalRequest(r);
-  }
-
-  // Pre-seed holiday periods and sample declarations
-  saveLocalHolidayPeriods(DEFAULT_HOLIDAY_PERIODS);
-
-  const sampleDeclarations: HolidayDeclaration[] = [
-    {
-      id: 'DEC_deepavali-2026_2022506042',
-      studentId: 'USR_2022506042',
-      studentRegNo: '2022506042',
-      studentName: 'K. Vigneshwaran',
-      hostelBlock: 'Marutham',
-      roomNumber: '204',
-      periodId: 'deepavali-2026',
-      stayingInHostel: true,
-      presenceDates: ['2026-11-06', '2026-11-07', '2026-11-08'],
-      mealsByDate: {
-        '2026-11-06': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-07': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-08': { breakfast: true, lunch: false, dinner: true }
-      },
-      operationalNotes: 'Preparing for gate exam coaching classes',
-      submittedAt: '2026-10-25T10:00:00.000Z',
-      updatedAt: '2026-10-25T10:00:00.000Z',
-      academicYear: '2026-2027'
-    },
-    {
-      id: 'DEC_deepavali-2026_2026503040',
-      studentId: 'USR_2026503040',
-      studentName: 'Vibin Appachi',
-      studentRegNo: '2026503040',
-      hostelBlock: 'Thamirabarani',
-      roomNumber: '6206',
-      periodId: 'deepavali-2026',
-      stayingInHostel: false,
-      presenceDates: [],
-      mealsByDate: {},
-      operationalNotes: 'Traveling home to Madurai for Diwali celebration with parents',
-      submittedAt: '2026-10-26T14:30:00.000Z',
-      updatedAt: '2026-10-26T14:30:00.000Z',
-      academicYear: '2026-2027'
-    },
-    {
-      id: 'DEC_deepavali-2026_2024508012',
-      studentId: 'USR_2024508012',
-      studentName: 'M. Naveen Kumar',
-      studentRegNo: '2024508012',
-      hostelBlock: 'Kaveri',
-      roomNumber: '108',
-      periodId: 'deepavali-2026',
-      stayingInHostel: true,
-      presenceDates: ['2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12'],
-      mealsByDate: {
-        '2026-11-06': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-07': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-08': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-09': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-10': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-11': { breakfast: true, lunch: true, dinner: true },
-        '2026-11-12': { breakfast: true, lunch: true, dinner: true }
-      },
-      operationalNotes: 'Library project research',
-      submittedAt: '2026-10-26T18:00:00.000Z',
-      updatedAt: '2026-10-26T18:00:00.000Z',
-      academicYear: '2026-2027'
-    }
-  ];
-
-  for (const d of sampleDeclarations) {
-    saveLocalHolidayDeclaration(d);
-  }
-
-  if (typeof localStorage !== 'undefined' && localStorage.getItem(SEED_FLAG_KEY)) {
-    return;
-  }
-
-  try {
-    // 1. Seed users to system_config/user_registry
-    const userMap: Record<string, UserProfile> = {};
-    for (const u of seedUsers) {
-      userMap[normalizeId(u.uniqueId)] = u;
-    }
-    await setDoc(doc(db, 'system_config', 'user_registry'), userMap, { merge: true });
-
-    // 2. Seed outpasses to system_config/outpass_registry
-    const outpassMap: Record<string, OutpassRequest> = {};
-    for (const r of sampleRequests) {
-      outpassMap[r.outpassId] = r;
-      // also write to requests collection
-      await setDoc(doc(db, 'requests', r.outpassId), r, { merge: true });
-    }
-    await setDoc(doc(db, 'system_config', 'outpass_registry'), {
-      outpassesMap: outpassMap,
-      lastUpdated: new Date().toISOString()
-    }, { merge: true });
-
-    // 3. Seed holiday periods
-    await setDoc(doc(db, 'system_config', 'holiday_periods'), {
-      periods: DEFAULT_HOLIDAY_PERIODS,
-      lastUpdated: new Date().toISOString()
-    }, { merge: true });
-
-    // 4. Seed sample declarations
-    const decMap: Record<string, HolidayDeclaration> = {};
-    for (const d of sampleDeclarations) {
-      decMap[d.id] = d;
-      await setDoc(doc(db, 'holiday_declarations', d.id), d, { merge: true });
-    }
-    await setDoc(doc(db, 'system_config', 'holiday_declarations_deepavali-2026'), {
-      periodId: 'deepavali-2026',
-      declarationsMap: decMap,
-      lastUpdated: new Date().toISOString()
-    }, { merge: true });
-
-    localStorage.setItem(SEED_FLAG_KEY, 'true');
-  } catch {
-    // Non-blocking fallback to local cache
-  }
-}
-

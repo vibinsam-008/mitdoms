@@ -1,18 +1,29 @@
 import React, { useState } from 'react';
-import { Role, UserProfile, HOSTEL_BLOCKS, BRANCHES, GATE_LOCATIONS } from '../types';
+import {
+  Role,
+  UserProfile,
+  HOSTEL_BLOCKS,
+  HOSTEL_MESSES,
+  BRANCHES,
+  GATE_LOCATIONS,
+  getBlockDbName,
+  getMessDbName,
+  getDefaultMessForBlock
+} from '../types';
 import { registerUser, checkIfUniqueIdExists } from '../firebase/dbService';
-import { 
-  GraduationCap, 
-  ShieldCheck, 
-  Building2, 
-  KeyRound, 
-  ArrowLeft, 
-  UserPlus, 
-  AlertCircle, 
-  CheckCircle2, 
+import {
+  GraduationCap,
+  ShieldCheck,
+  Building2,
+  KeyRound,
+  ArrowLeft,
+  UserPlus,
+  AlertCircle,
+  CheckCircle2,
   Lock,
   ArrowRight,
-  ShieldAlert
+  ShieldAlert,
+  Utensils
 } from 'lucide-react';
 
 interface RoleRegisterPageProps {
@@ -34,6 +45,7 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [hostelBlock, setHostelBlock] = useState<string>(HOSTEL_BLOCKS[0]);
+  const [messName, setMessName] = useState<string>(getDefaultMessForBlock(HOSTEL_BLOCKS[0]));
   const [roomNumber, setRoomNumber] = useState('');
   const [branch, setBranch] = useState<string>(BRANCHES[0]);
   const [year, setYear] = useState<string>('III');
@@ -89,9 +101,9 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
         return {
           title: 'Hostel Mess Supervisor Registration',
           idLabel: 'Mess Staff ID',
-          idPlaceholder: 'e.g., MESS-SUPERVISOR-02',
-          icon: KeyRound,
-          desc: 'Register mess & kitchen catering supervisor account for holiday food counting'
+          idPlaceholder: 'e.g., MESS-SUPERVISOR-01',
+          icon: Utensils,
+          desc: 'Register mess supervisor account linked to hostel_<mess_name> database'
         };
     }
   };
@@ -168,6 +180,9 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
         password,
         ...(role === 'STUDENT' ? {
           hostelBlock,
+          blockDbName: getBlockDbName(hostelBlock),
+          messName,
+          messDbName: getMessDbName(messName, hostelBlock),
           roomNumber: roomNumber.trim(),
           branch,
           year,
@@ -176,6 +191,9 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
         } : {}),
         ...(role === 'RC' ? {
           hostelBlock,
+          blockDbName: getBlockDbName(hostelBlock),
+          messName,
+          messDbName: getMessDbName(messName, hostelBlock),
           designation: designation.trim() || `Resident Counsellor (${hostelBlock} Block)`
         } : {}),
         ...(role === 'EW' ? {
@@ -183,6 +201,11 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
         } : {}),
         ...(role === 'GATEKEEPER' ? {
           gateLocation
+        } : {}),
+        ...(role === 'MESS_STAFF' ? {
+          messName,
+          messDbName: getMessDbName(messName),
+          designation: designation.trim() || `Mess Supervisor (${messName})`
         } : {})
       };
 
@@ -340,14 +363,19 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
                 <p className="text-xs font-semibold text-zinc-300">Hostel Residency & Academic Info</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-zinc-400 mb-1">Hostel Block</label>
+                    <label className="block text-xs font-medium text-zinc-400 mb-1">
+                      Hostel Block <span className="font-mono text-emerald-400">({getBlockDbName(hostelBlock)})</span>
+                    </label>
                     <select
                       value={hostelBlock}
-                      onChange={(e) => setHostelBlock(e.target.value)}
+                      onChange={(e) => {
+                        setHostelBlock(e.target.value);
+                        setMessName(getDefaultMessForBlock(e.target.value));
+                      }}
                       className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-zinc-500"
                     >
                       {HOSTEL_BLOCKS.map(b => (
-                        <option key={b} value={b}>{b} Block</option>
+                        <option key={b} value={b}>{b} Block → {getBlockDbName(b)}</option>
                       ))}
                     </select>
                   </div>
@@ -362,6 +390,21 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
                       required
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">
+                    Assigned Hostel Mess <span className="font-mono text-amber-400">({getMessDbName(messName, hostelBlock)})</span>
+                  </label>
+                  <select
+                    value={messName}
+                    onChange={(e) => setMessName(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 focus:outline-none focus:border-amber-500"
+                  >
+                    {HOSTEL_MESSES.map(m => (
+                      <option key={m} value={m}>{m} → {getMessDbName(m)}</option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -433,19 +476,38 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
                   </div>
                   <select
                     value={hostelBlock}
-                    onChange={(e) => setHostelBlock(e.target.value)}
+                    onChange={(e) => {
+                      setHostelBlock(e.target.value);
+                      setMessName(getDefaultMessForBlock(e.target.value));
+                    }}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm font-semibold text-white focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer"
                     required
                   >
                     {HOSTEL_BLOCKS.map(block => (
                       <option key={block} value={block} className="bg-zinc-900 text-white py-1">
-                        {block} Block (Hostel)
+                        {block} Block → {getBlockDbName(block)}
                       </option>
                     ))}
                   </select>
                   <p className="text-[11px] text-zinc-400 mt-1.5 leading-relaxed">
-                    Student outpass applications from this specific hostel block will be stored in a specialized database partition and automatically routed to your RC console for confirmation.
+                    Exclusively connected to <span className="font-mono text-emerald-400">{getBlockDbName(hostelBlock)}</span> for outpass approvals and <span className="font-mono text-amber-400">{getMessDbName(messName, hostelBlock)}</span> for mess headcount.
                   </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-zinc-200 mb-1.5">
+                    Linked Hostel Mess Database <span className="font-mono text-amber-400">({getMessDbName(messName, hostelBlock)})</span>
+                  </label>
+                  <select
+                    value={messName}
+                    onChange={(e) => setMessName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm text-white focus:outline-none focus:border-amber-500 cursor-pointer"
+                    required
+                  >
+                    {HOSTEL_MESSES.map(m => (
+                      <option key={m} value={m}>{m} → {getMessDbName(m)}</option>
+                    ))}
+                  </select>
                 </div>
 
                 <div>
@@ -457,6 +519,41 @@ export const RoleRegisterPage: React.FC<RoleRegisterPageProps> = ({
                     value={designation}
                     onChange={(e) => setDesignation(e.target.value)}
                     placeholder={`Resident Counsellor, ${hostelBlock} Block`}
+                    className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            {role === 'MESS_STAFF' && (
+              <div className="space-y-3 pt-2 border-t border-zinc-800">
+                <div>
+                  <label className="block text-xs font-bold text-zinc-200 mb-1.5">
+                    Assigned Mess Database <span className="font-mono text-amber-400">({getMessDbName(messName)})</span>
+                  </label>
+                  <select
+                    value={messName}
+                    onChange={(e) => setMessName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-zinc-950 border border-zinc-700 text-sm text-white focus:outline-none focus:border-amber-500 cursor-pointer"
+                    required
+                  >
+                    {HOSTEL_MESSES.map(m => (
+                      <option key={m} value={m}>{m} → {getMessDbName(m)}</option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-zinc-400 mt-1">
+                    Shared with Resident Counsellors to track daily present/absent headcount and minimize food wastage.
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1">
+                    Designation (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={designation}
+                    onChange={(e) => setDesignation(e.target.value)}
+                    placeholder={`Mess Supervisor (${messName})`}
                     className="w-full px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
                   />
                 </div>

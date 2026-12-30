@@ -1,5 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Role, UserProfile, OutpassRequest } from './types';
+import {
+  Role,
+  UserProfile,
+  OutpassRequest,
+  MessHeadcountEntry,
+  StudentLogEntry
+} from './types';
 import { Navbar } from './components/Navbar';
 import { WelcomeRoleSelector } from './components/WelcomeRoleSelector';
 import { RoleLoginPage } from './components/RoleLoginPage';
@@ -9,19 +15,24 @@ import { RCDashboard } from './components/RCDashboard';
 import { GatekeeperDashboard } from './components/GatekeeperDashboard';
 import { EWDashboard } from './components/EWDashboard';
 import { HolidayMessModule } from './components/HolidayMessModule';
-import { 
-  testConnection, 
-} from './firebase/config';
-import { 
-  subscribeToOutpasses, 
-  seedInitialDemoData,
-  fetchOutpassesFromServer
+import { testConnection } from './firebase/config';
+import {
+  ensureCleanEmptyDatabase,
+  subscribeToOutpasses,
+  subscribeToAllMessDatabases,
+  subscribeToStudentLogs,
+  subscribeToRegisteredStudents,
+  fetchOutpassesFromServer,
+  resetAllDatabasesToNull
 } from './firebase/dbService';
 
 const SESSION_USER_KEY = 'mit_outpass_session_user';
 const SESSION_ROLE_KEY = 'mit_outpass_session_role';
 
 export default function App() {
+  // Ensure stale demo caches are purged once before reading session
+  ensureCleanEmptyDatabase();
+
   const [currentRole, setCurrentRole] = useState<Role | null>(() => {
     return (localStorage.getItem(SESSION_ROLE_KEY) as Role) || null;
   });
@@ -38,37 +49,58 @@ export default function App() {
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [activeView, setActiveView] = useState<'OUTPASS' | 'HOLIDAY_MESS'>('OUTPASS');
   const [requests, setRequests] = useState<OutpassRequest[]>([]);
+  const [messEntries, setMessEntries] = useState<MessHeadcountEntry[]>([]);
+  const [studentLogs, setStudentLogs] = useState<StudentLogEntry[]>([]);
+  const [registeredStudents, setRegisteredStudents] = useState<UserProfile[]>([]);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(true);
-  const [syncLatencyMs, setSyncLatencyMs] = useState<number>(38);
+  const [syncLatencyMs, setSyncLatencyMs] = useState<number>(0);
 
   const handleManualSync = useCallback(async () => {
     const start = performance.now();
     try {
       const data = await fetchOutpassesFromServer();
       const elapsed = Math.round(performance.now() - start);
-      setSyncLatencyMs(Math.max(12, elapsed));
+      setSyncLatencyMs(Math.max(8, elapsed));
       setRequests(data);
     } catch {
-      // Ignore
+      // Ignore sync warning
     }
   }, []);
 
-  // Initialize and Seed Demo Data on boot
-  useEffect(() => {
-    testConnection();
-    seedInitialDemoData();
+  const handleResetAllDatabases = useCallback(async () => {
+    const result = await resetAllDatabasesToNull();
+    setRequests([]);
+    setMessEntries([]);
+    setStudentLogs([]);
+    setRegisteredStudents([]);
+    return result;
+  }, []);
 
-    // Subscribe to Real-Time Outpass collection with minimum latency
-    const unsubscribe = subscribeToOutpasses((data) => {
+  useEffect(() => {
+    ensureCleanEmptyDatabase();
+    testConnection();
+
+    const unsubOutpasses = subscribeToOutpasses(data => {
       setRequests(data);
+    });
+    const unsubMess = subscribeToAllMessDatabases(entries => {
+      setMessEntries(entries);
+    });
+    const unsubLogs = subscribeToStudentLogs(logs => {
+      setStudentLogs(logs);
+    });
+    const unsubStudents = subscribeToRegisteredStudents(students => {
+      setRegisteredStudents(students);
     });
 
     return () => {
-      unsubscribe();
+      unsubOutpasses();
+      unsubMess();
+      unsubLogs();
+      unsubStudents();
     };
   }, []);
 
-  // Save session state to localStorage
   useEffect(() => {
     if (currentUser) {
       localStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
@@ -85,41 +117,40 @@ export default function App() {
     setCurrentRole(role);
     setAuthMode(action);
     setCurrentUser(null);
+    setActiveView(role === 'MESS_STAFF' ? 'HOLIDAY_MESS' : 'OUTPASS');
   };
 
   const handleLoginSuccess = (user: UserProfile) => {
     setCurrentUser(user);
     setCurrentRole(user.role);
+    setActiveView(user.role === 'MESS_STAFF' ? 'HOLIDAY_MESS' : 'OUTPASS');
   };
 
   const handleRegisterSuccess = (user: UserProfile) => {
     setCurrentUser(user);
     setCurrentRole(user.role);
+    setActiveView(user.role === 'MESS_STAFF' ? 'HOLIDAY_MESS' : 'OUTPASS');
   };
 
   const handleLogout = () => {
     setCurrentUser(null);
     setCurrentRole(null);
     setAuthMode('login');
+    setActiveView('OUTPASS');
     localStorage.removeItem(SESSION_USER_KEY);
     localStorage.removeItem(SESSION_ROLE_KEY);
   };
 
   const handleSwitchRole = () => {
-    setCurrentUser(null);
-    setCurrentRole(null);
-    setAuthMode('login');
-    localStorage.removeItem(SESSION_USER_KEY);
-    localStorage.removeItem(SESSION_ROLE_KEY);
-  };
-
-  const toggleTheme = () => {
-    setIsDarkMode(prev => !prev);
+    handleLogout();
   };
 
   return (
-    <div className={`min-h-screen ${isDarkMode ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900'} flex flex-col font-sans transition-colors duration-200`}>
-      {/* Top Header */}
+    <div
+      className={`min-h-screen ${
+        isDarkMode ? 'bg-zinc-950 text-zinc-100' : 'bg-zinc-50 text-zinc-900'
+      } flex flex-col font-sans transition-colors duration-200`}
+    >
       <Navbar
         currentUser={currentUser}
         currentRole={currentRole}
@@ -128,17 +159,14 @@ export default function App() {
         onLogout={handleLogout}
         onSwitchRole={handleSwitchRole}
         isDarkMode={isDarkMode}
-        onToggleTheme={toggleTheme}
+        onToggleTheme={() => setIsDarkMode(prev => !prev)}
       />
 
-      {/* Main Content Area */}
       <main className="flex-1">
-        {/* Step 1: Welcome Role Selector */}
         {!currentRole && (
           <WelcomeRoleSelector onSelectRole={handleSelectRoleFromWelcome} />
         )}
 
-        {/* Step 2: Login or Register for Selected Role */}
         {currentRole && !currentUser && authMode === 'login' && (
           <RoleLoginPage
             role={currentRole}
@@ -157,10 +185,10 @@ export default function App() {
           />
         )}
 
-        {/* Step 3: Role-Specific Authenticated Dashboards & Holiday Mess Count */}
         {currentUser && activeView === 'HOLIDAY_MESS' && (
           <HolidayMessModule
             currentUser={currentUser}
+            messEntries={messEntries}
             onNavigateToEW={() => setActiveView('OUTPASS')}
           />
         )}
@@ -172,41 +200,52 @@ export default function App() {
             )}
 
             {currentUser.role === 'RC' && (
-              <RCDashboard 
-                currentUser={currentUser} 
-                requests={requests} 
+              <RCDashboard
+                currentUser={currentUser}
+                requests={requests}
+                messEntries={messEntries}
                 onManualSync={handleManualSync}
                 syncLatencyMs={syncLatencyMs}
               />
             )}
 
             {currentUser.role === 'GATEKEEPER' && (
-              <GatekeeperDashboard currentUser={currentUser} requests={requests} />
+              <GatekeeperDashboard
+                currentUser={currentUser}
+                requests={requests}
+                studentLogs={studentLogs}
+              />
             )}
 
             {currentUser.role === 'EW' && (
-              <EWDashboard 
-                currentUser={currentUser} 
+              <EWDashboard
+                currentUser={currentUser}
                 requests={requests}
+                registeredStudents={registeredStudents}
                 onNavigateToHolidayMess={() => setActiveView('HOLIDAY_MESS')}
+                onResetAllDatabases={handleResetAllDatabases}
               />
             )}
 
             {currentUser.role === 'MESS_STAFF' && (
-              <HolidayMessModule currentUser={currentUser} />
+              <HolidayMessModule
+                currentUser={currentUser}
+                messEntries={messEntries}
+              />
             )}
           </>
         )}
       </main>
 
-      {/* Institutional Footer */}
       <footer className="border-t border-zinc-800/80 py-4 px-4 sm:px-6 text-center text-xs text-zinc-400 no-print">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
-          <p>© 2026 Madras Institute of Technology (MIT) Hostels, Anna University. All rights reserved.</p>
-          <div className="flex items-center gap-4 font-mono text-[11px] text-zinc-400">
-            <span>20-Year Institutional Architecture</span>
+          <p>© 2026 Madras Institute of Technology (MIT) Hostels, Anna University.</p>
+          <div className="flex flex-wrap items-center justify-center gap-3 font-mono text-[11px] text-zinc-400">
+            <span>hostel_&lt;block_name&gt;</span>
             <span>•</span>
-            <span>Zero-Duplicate Collision Engine</span>
+            <span>hostel_&lt;mess_name&gt;</span>
+            <span>•</span>
+            <span>log_student</span>
           </div>
         </div>
       </footer>

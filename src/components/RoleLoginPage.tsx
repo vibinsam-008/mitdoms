@@ -12,7 +12,6 @@ import {
   Eye, 
   EyeOff,
   UserPlus,
-  Sparkles,
   Utensils
 } from 'lucide-react';
 
@@ -42,50 +41,45 @@ export const RoleLoginPage: React.FC<RoleLoginPageProps> = ({
           title: 'Student Inmate Login',
           subtitle: 'Madras Institute of Technology Hostel Resident Portal',
           idLabel: 'Register Number / Roll No',
-          idPlaceholder: 'e.g., 2022506042 or 2023504018',
+          idPlaceholder: 'Enter your registered Roll No',
           icon: GraduationCap,
-          accentColor: 'text-zinc-100',
-          demoAccount: { id: '2022506042', name: 'K. Vigneshwaran (III Year AI&DS)' }
+          accentColor: 'text-zinc-100'
         };
       case 'RC':
         return {
           title: 'Resident Counsellor (RC) Login',
-          subtitle: 'Hostel Block Leave Endorsement & Parent Call Verification',
+          subtitle: 'Hostel Block Leave Endorsement & Mess Roster',
           idLabel: 'Resident Counsellor Staff ID',
-          idPlaceholder: 'e.g., RC-MANICKAM',
+          idPlaceholder: 'Enter your registered RC Staff ID',
           icon: ShieldCheck,
-          accentColor: 'text-emerald-400',
-          demoAccount: { id: 'RC-MANICKAM', name: 'Dr. R. Manickam (RC)' }
+          accentColor: 'text-emerald-400'
         };
       case 'EW':
         return {
           title: 'Executive Warden (EW) Login',
-          subtitle: 'Hostel Central Office Administration & 20-Year Archive',
+          subtitle: 'Hostel Central Office & Outpass History by Date',
           idLabel: 'Executive Warden ID / Email',
-          idPlaceholder: 'e.g., EW-WARDEN-01 or ew.warden@mitindia.edu',
+          idPlaceholder: 'Enter your registered Warden ID',
           icon: Building2,
-          accentColor: 'text-blue-400',
-          demoAccount: { id: 'EW-WARDEN-01', name: 'Prof. Dr. S. K. Sundaramoorthy (EW)' }
+          accentColor: 'text-blue-400'
         };
       case 'GATEKEEPER':
         return {
-          title: 'Main Gate Security Login',
-          subtitle: 'Campus Outpass QR Verification & Movement Timestamp Logging',
+          title: 'Gatekeeper Security Login',
+          subtitle: 'QR Verification & Student Log Dashboard',
           idLabel: 'Security Guard / Badge ID',
-          idPlaceholder: 'e.g., SEC-GATE-01',
+          idPlaceholder: 'Enter your registered Badge ID',
           icon: KeyRound,
-          accentColor: 'text-amber-400',
-          demoAccount: { id: 'SEC-GATE-01', name: 'M. Selvam (Main Gate Post)' }
+          accentColor: 'text-amber-400'
         };
       case 'MESS_STAFF':
         return {
           title: 'Hostel Mess Supervisor Login',
-          subtitle: 'Holiday Catering Planning & Kitchen Headcount Operations',
+          subtitle: 'Daily Mess Headcount & Food Wastage Prevention',
           idLabel: 'Mess Supervisor Staff ID / Email',
-          idPlaceholder: 'e.g., MESS-CHEF-01 or mess.supervisor@mitindia.edu',
+          idPlaceholder: 'Enter your registered Mess Staff ID',
           icon: Utensils,
-          accentColor: 'text-amber-400',
-          demoAccount: { id: 'MESS-CHEF-01', name: 'K. Arumugam (Mess Supervisor)' }
+          accentColor: 'text-amber-400'
         };
     }
   };
@@ -117,12 +111,6 @@ export const RoleLoginPage: React.FC<RoleLoginPageProps> = ({
     }
   };
 
-  const handleFillDemo = () => {
-    setIdentifier(details.demoAccount.id);
-    setPassword('password123');
-    setErrorMessage(null);
-  };
-
   return (
     <div className="min-h-[calc(100vh-4rem)] flex items-center justify-center py-8 px-4 sm:px-6 lg:px-8">
       <div className="w-full max-w-md">
@@ -150,20 +138,9 @@ export const RoleLoginPage: React.FC<RoleLoginPageProps> = ({
             </p>
           </div>
 
-          {/* Quick Demo Fill Button */}
-          <div className="mb-5 p-2.5 rounded-lg bg-zinc-950/80 border border-zinc-800 flex items-center justify-between">
-            <div className="text-left">
-              <p className="text-[11px] font-mono text-zinc-400">Quick Test Credential</p>
-              <p className="text-xs font-semibold text-zinc-200">{details.demoAccount.name}</p>
-            </div>
-            <button
-              type="button"
-              onClick={handleFillDemo}
-              className="flex items-center gap-1 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition-colors border border-zinc-700"
-            >
-              <Sparkles className="w-3 h-3 text-amber-400" />
-              <span>Fill Demo</span>
-            </button>
+          {/* Empty-start guidance */}
+          <div className="mb-5 p-2.5 rounded-lg bg-zinc-950/80 border border-zinc-800 text-[11px] text-zinc-400 text-center">
+            No pre-seeded accounts exist. Register your {role} account first to access your portal.
           </div>
 
           {/* Error Alert */}
@@ -195,7 +172,6 @@ export const RoleLoginPage: React.FC<RoleLoginPageProps> = ({
                 <label className="block text-xs font-medium text-zinc-300">
                   Password <span className="text-red-400">*</span>
                 </label>
-                <span className="text-[10px] text-zinc-400 font-mono">Demo: password123</span>
               </div>
               <div className="relative">
                 <input

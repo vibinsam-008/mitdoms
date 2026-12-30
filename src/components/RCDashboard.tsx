@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { UserProfile, OutpassRequest, HOSTEL_BLOCKS } from '../types';
+import {
+  UserProfile,
+  OutpassRequest,
+  MessHeadcountEntry,
+  HOSTEL_BLOCKS,
+  getBlockDbName,
+  getMessDbName,
+  getDefaultMessForBlock
+} from '../types';
 import { rcReviewOutpass, playNotificationChime } from '../firebase/dbService';
 import { PrintableOutpassModal } from './PrintableOutpassModal';
 import { 
@@ -25,12 +33,14 @@ import {
   Zap,
   Volume2,
   VolumeX,
-  Radio
+  Radio,
+  Utensils
 } from 'lucide-react';
 
 interface RCDashboardProps {
   currentUser: UserProfile;
   requests: OutpassRequest[];
+  messEntries?: MessHeadcountEntry[];
   onManualSync?: () => Promise<void>;
   syncLatencyMs?: number;
 }
@@ -38,12 +48,17 @@ interface RCDashboardProps {
 export const RCDashboard: React.FC<RCDashboardProps> = ({ 
   currentUser, 
   requests,
+  messEntries = [],
   onManualSync,
   syncLatencyMs = 42
 }) => {
   const assignedHostel = currentUser.hostelBlock || 'Marutham';
+  const assignedMess = currentUser.messName || getDefaultMessForBlock(assignedHostel);
+  const assignedMessDb = currentUser.messDbName || getMessDbName(assignedMess, assignedHostel);
+  const assignedBlockDb = currentUser.blockDbName || getBlockDbName(assignedHostel);
   const [selectedBlock, setSelectedBlock] = useState<string>(assignedHostel);
-  const [activeTab, setActiveTab] = useState<'PENDING' | 'DECIDED' | 'ALL'>('PENDING');
+  const [activeTab, setActiveTab] = useState<'PENDING' | 'DECIDED' | 'ALL' | 'MESS'>('PENDING');
+  const [messDateFilter, setMessDateFilter] = useState<string>(new Date().toISOString().slice(0, 10));
   const [searchQuery, setSearchQuery] = useState('');
   const [reviewRemarks, setReviewRemarks] = useState<{ [outpassId: string]: string }>({});
   const [parentVerifiedMap, setParentVerifiedMap] = useState<{ [outpassId: string]: boolean }>({});
@@ -121,11 +136,22 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
     const isParentVerified = parentVerifiedMap[req.outpassId] ?? (decision === 'APPROVED');
 
     try {
-      await rcReviewOutpass(req.outpassId, decision, remarks, isParentVerified, currentUser);
+      const result = await rcReviewOutpass(
+        req.outpassId,
+        decision,
+        remarks,
+        isParentVerified,
+        currentUser,
+        req.hostelBlock
+      );
+      if (!result.success) {
+        setActionToast(result.error || 'Failed to update outpass.');
+        return;
+      }
       setActionToast(
         decision === 'APPROVED'
-          ? `✓ Outpass ${req.outpassId} approved! Instantly pushed to Main Gate Security & Hostel Office.`
-          : `✗ Outpass ${req.outpassId} declined with remarks recorded.`
+          ? `✓ ${req.outpassId} approved in ${getBlockDbName(req.hostelBlock)}! QR is now active (2 scans allowed) & ${assignedMessDb} updated.`
+          : `✗ ${req.outpassId} declined. QR remains invalid & mess count updated.`
       );
       setTimeout(() => setActionToast(null), 5000);
     } catch {
@@ -261,10 +287,10 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
         </div>
 
         {/* Quick Stats Badges (Optimized for phone taps) */}
-        <div className="grid grid-cols-3 gap-2 sm:gap-4 mt-5 pt-4 border-t border-zinc-800">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3 mt-5 pt-4 border-t border-zinc-800">
           <button
             onClick={() => setActiveTab('PENDING')}
-            className={`p-3 rounded-xl border text-center transition-all ${
+            className={`p-3 rounded-xl border text-center transition-all cursor-pointer ${
               activeTab === 'PENDING'
                 ? 'bg-amber-950/60 border-amber-600/80 shadow-md ring-1 ring-amber-500'
                 : 'bg-zinc-950/60 border-zinc-800/80 hover:bg-zinc-800/40'
@@ -276,7 +302,7 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('DECIDED')}
-            className={`p-3 rounded-xl border text-center transition-all ${
+            className={`p-3 rounded-xl border text-center transition-all cursor-pointer ${
               activeTab === 'DECIDED'
                 ? 'bg-emerald-950/60 border-emerald-600/80 shadow-md ring-1 ring-emerald-500'
                 : 'bg-zinc-950/60 border-zinc-800/80 hover:bg-zinc-800/40'
@@ -288,7 +314,7 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
 
           <button
             onClick={() => setActiveTab('ALL')}
-            className={`p-3 rounded-xl border text-center transition-all ${
+            className={`p-3 rounded-xl border text-center transition-all cursor-pointer ${
               activeTab === 'ALL'
                 ? 'bg-zinc-800 border-zinc-600 shadow-md ring-1 ring-zinc-500'
                 : 'bg-zinc-950/60 border-zinc-800/80 hover:bg-zinc-800/40'
@@ -296,6 +322,22 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
           >
             <span className="text-[11px] text-zinc-400 block font-medium">All Inmates</span>
             <span className="text-xl sm:text-2xl font-black font-mono text-zinc-200">{allInmatesCount}</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('MESS')}
+            className={`p-3 rounded-xl border text-center transition-all cursor-pointer ${
+              activeTab === 'MESS'
+                ? 'bg-orange-950/60 border-orange-500 shadow-md ring-1 ring-orange-500'
+                : 'bg-zinc-950/60 border-zinc-800/80 hover:bg-zinc-800/40'
+            }`}
+          >
+            <span className="text-[11px] text-amber-300 block font-medium flex items-center justify-center gap-1">
+              <Utensils className="w-3 h-3" /> Mess Roster
+            </span>
+            <span className="text-xl sm:text-2xl font-black font-mono text-orange-400">
+              {messEntries.filter(e => e.messDbName === assignedMessDb && e.date === messDateFilter && e.status === 'PRESENT').length}
+            </span>
           </button>
         </div>
       </div>
@@ -322,16 +364,16 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
           <div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold text-white tracking-tight">
-                Specialized Database: <span className="text-emerald-400 font-mono font-extrabold">{assignedHostel} Block</span>
+                Outpass DB: <span className="text-emerald-400 font-mono font-extrabold">{assignedBlockDb}</span>
               </span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/80">
-                Respective RC Queue
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950/80 text-amber-300 border border-amber-700/80">
+                Mess DB: {assignedMessDb}
               </span>
             </div>
             <p className="text-xs text-zinc-400 mt-0.5">
-              {selectedBlock === assignedHostel 
-                ? `Exclusively displaying outpass requests from ${assignedHostel} Block inmates.` 
-                : `Viewing campus-wide outpasses. Tap below to filter to your assigned ${assignedHostel} Block.`}
+              {selectedBlock === assignedHostel
+                ? `Shared with Student Portal & Hostel Office for ${assignedHostel} Block.`
+                : `Viewing campus-wide outpasses.`}
             </p>
           </div>
         </div>
@@ -621,6 +663,96 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
           </div>
         )}
       </div>
+
+      {/* Shared Mess Roster Tab (hostel_<mess_name>) */}
+      {activeTab === 'MESS' && (() => {
+        const dayEntries = messEntries.filter(
+          e => e.messDbName === assignedMessDb && e.date === messDateFilter
+        );
+        const presentList = dayEntries.filter(e => e.status === 'PRESENT');
+        const absentList = dayEntries.filter(e => e.status === 'ABSENT');
+        return (
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-4 shadow-xl">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Utensils className="w-4 h-4 text-amber-400" />
+                  <span>Students Present at Mess ({assignedMess} • {assignedMessDb})</span>
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Shared directly with the Mess Supervisor portal to minimize daily food wastage.
+                </p>
+              </div>
+              <input
+                type="date"
+                value={messDateFilter}
+                onChange={(e) => setMessDateFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-xs font-mono text-white focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-900/60">
+                <span className="text-[10px] font-mono text-emerald-300 uppercase">Present in Mess</span>
+                <p className="text-2xl font-black font-mono text-emerald-400">{presentList.length}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-900/60">
+                <span className="text-[10px] font-mono text-amber-300 uppercase">Absent (On Leave)</span>
+                <p className="text-2xl font-black font-mono text-amber-400">{absentList.length}</p>
+              </div>
+              <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800">
+                <span className="text-[10px] font-mono text-zinc-400 uppercase">Total Entries</span>
+                <p className="text-2xl font-black font-mono text-white">{dayEntries.length}</p>
+              </div>
+            </div>
+
+            {dayEntries.length === 0 ? (
+              <div className="p-8 text-center text-xs text-zinc-400 bg-zinc-950 rounded-xl border border-zinc-800">
+                No mess headcount records found in <span className="font-mono text-amber-300">{assignedMessDb}</span> for {messDateFilter}.
+              </div>
+            ) : (
+              <div className="overflow-x-auto bg-zinc-950 rounded-xl border border-zinc-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-zinc-900 text-zinc-400 font-mono border-b border-zinc-800">
+                    <tr>
+                      <th className="py-2.5 px-3">Student Name</th>
+                      <th className="py-2.5 px-3">Reg No</th>
+                      <th className="py-2.5 px-3">Block / Room</th>
+                      <th className="py-2.5 px-3">Mess Status</th>
+                      <th className="py-2.5 px-3">Meals (B/L/D)</th>
+                      <th className="py-2.5 px-3">Source</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 text-zinc-200">
+                    {dayEntries.map(e => (
+                      <tr key={e.entryId} className="hover:bg-zinc-900/50">
+                        <td className="py-2.5 px-3 font-bold text-white">{e.studentName}</td>
+                        <td className="py-2.5 px-3 font-mono text-blue-300">{e.studentRegNo}</td>
+                        <td className="py-2.5 px-3">{e.hostelBlock} • Rm {e.roomNumber}</td>
+                        <td className="py-2.5 px-3">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                            e.status === 'PRESENT'
+                              ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                              : 'bg-amber-950 text-amber-300 border border-amber-800'
+                          }`}>
+                            {e.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px]">
+                          {e.breakfast ? 'B' : '-'} / {e.lunch ? 'L' : '-'} / {e.dinner ? 'D' : '-'}
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] text-zinc-400 font-mono">
+                          {e.domsId || e.source}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Printable Certificate Modal */}
       {selectedForCertificate && (
