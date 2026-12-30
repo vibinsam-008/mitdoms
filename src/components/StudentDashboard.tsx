@@ -10,7 +10,7 @@ import {
   getDefaultMessForBlock,
   isOutpassQrApprovedByRC
 } from '../types';
-import { createOutpass } from '../firebase/dbService';
+import { createOutpass, normalizeId } from '../firebase/dbService';
 import { PrintableOutpassModal } from './PrintableOutpassModal';
 import {
   PlusCircle,
@@ -63,9 +63,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({ currentUser,
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccessToast, setSubmitSuccessToast] = useState<string | null>(null);
 
-  // Filter requests belonging to this student (or matching register number)
+  // Filter requests belonging to this student (normalized match for ID or Register Number)
+  const myNormalizedId = normalizeId(currentUser.id);
+  const myNormalizedReg = normalizeId(currentUser.uniqueId);
   const myRequests = requests.filter(
-    r => r.studentId === currentUser.id || r.studentRegNo.toUpperCase() === currentUser.uniqueId.toUpperCase()
+    r =>
+      (myNormalizedId && normalizeId(r.studentId) === myNormalizedId) ||
+      (myNormalizedReg && normalizeId(r.studentRegNo) === myNormalizedReg)
   );
 
   const activeRequests = myRequests.filter(r => ['PENDING_RC', 'APPROVED', 'OUT_OF_CAMPUS'].includes(r.status));

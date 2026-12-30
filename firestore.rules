@@ -15,7 +15,8 @@ service cloud.firestore {
     // - hostel_<block_name> (exclusive outpass database per hostel block)
     // - hostel_<mess_name>  (daily mess headcount & present/absent roster database)
     match /{dbName}/{docId} {
-      allow read: if dbName.matches('^hostel_[a-z0-9_]+$') && isValidId(docId);
+      allow get: if dbName.matches('^hostel_[a-z0-9_]+$') && isValidId(docId);
+      allow list: if dbName.matches('^hostel_[a-z0-9_]+$');
       allow create, update: if dbName.matches('^hostel_[a-z0-9_]+$')
                             && isValidId(docId)
                             && request.resource.data.keys().size() <= 60;
@@ -24,7 +25,8 @@ service cloud.firestore {
 
     // Database 3: log_student (Gatekeeper twice-scannable QR movement log)
     match /log_student/{domsId} {
-      allow read: if isValidId(domsId);
+      allow get: if isValidId(domsId);
+      allow list: if true;
       allow create, update: if isValidId(domsId)
                             && request.resource.data.domsId is string
                             && request.resource.data.studentRegNo is string
@@ -38,7 +40,8 @@ service cloud.firestore {
 
     // Registered User Accounts (starts empty; append-only on user registration)
     match /users/{userId} {
-      allow read: if isValidId(userId);
+      allow get: if isValidId(userId);
+      allow list: if true;
       allow create, update: if isValidId(userId)
                     && request.resource.data.id is string
                     && request.resource.data.uniqueId is string
@@ -47,7 +50,8 @@ service cloud.firestore {
     }
 
     match /students/{userId} {
-      allow read: if isValidId(userId);
+      allow get: if isValidId(userId);
+      allow list: if true;
       allow create, update: if isValidId(userId)
                     && request.resource.data.uniqueId is string
                     && request.resource.data.role == 'STUDENT';
@@ -55,7 +59,8 @@ service cloud.firestore {
     }
 
     match /admins/{userId} {
-      allow read: if isValidId(userId);
+      allow get: if isValidId(userId);
+      allow list: if true;
       allow create, update: if isValidId(userId)
                     && request.resource.data.uniqueId is string
                     && request.resource.data.role in ['RC', 'EW', 'GATEKEEPER', 'MESS_STAFF'];
@@ -64,33 +69,44 @@ service cloud.firestore {
 
     // Legacy collections kept deletable for full database reset to empty
     match /requests/{outpassId} {
-      allow read, delete: if isValidId(outpassId);
+      allow get: if isValidId(outpassId);
+      allow list: if true;
+      allow delete: if isValidId(outpassId);
       allow create, update: if false;
     }
 
     match /hostel_blocks/{blockId}/requests/{outpassId} {
-      allow read, delete: if isValidId(blockId) && isValidId(outpassId);
+      allow get: if isValidId(blockId) && isValidId(outpassId);
+      allow list: if isValidId(blockId);
+      allow delete: if isValidId(blockId) && isValidId(outpassId);
       allow create, update: if false;
     }
 
     match /holiday_declarations/{declarationId} {
-      allow read, delete: if isValidId(declarationId);
+      allow get: if isValidId(declarationId);
+      allow list: if true;
+      allow delete: if isValidId(declarationId);
       allow create, update: if isValidId(declarationId)
                             && request.resource.data.periodId is string
                             && request.resource.data.studentRegNo is string;
     }
 
     match /holiday_periods/{periodId} {
-      allow read, write: if isValidId(periodId);
+      allow get: if isValidId(periodId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(periodId);
     }
 
     match /system_config/{configId} {
-      allow read, write: if isValidId(configId);
+      allow get: if isValidId(configId);
+      allow list: if true;
+      allow create, update, delete: if isValidId(configId);
     }
 
     // Audit Logs (append-only, deletable only during explicit database reset)
     match /audit_logs/{eventId} {
-      allow read: if isValidId(eventId);
+      allow get: if isValidId(eventId);
+      allow list: if true;
       allow create: if isValidId(eventId)
                     && request.resource.data.eventId is string
                     && request.resource.data.outpassId is string;

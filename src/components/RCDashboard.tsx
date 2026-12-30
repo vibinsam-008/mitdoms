@@ -97,17 +97,24 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
     prevPendingIdsRef.current = currentPendingIds;
   }, [requests, soundEnabled]);
 
+  const matchesSelectedBlock = (reqBlock?: string) => {
+    if (selectedBlock === 'ALL' || selectedBlock === 'All Blocks') return true;
+    const normalizeBlock = (name?: string) =>
+      getBlockDbName((name || '').replace(/\s+block$/i, '').trim());
+    return normalizeBlock(reqBlock) === normalizeBlock(selectedBlock);
+  };
+
   // Filter requests
   const filteredRequests = requests.filter(req => {
-    if (selectedBlock !== 'ALL' && req.hostelBlock !== selectedBlock) {
+    if (!matchesSelectedBlock(req.hostelBlock)) {
       return false;
     }
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
-      const matchName = req.studentName.toLowerCase().includes(q);
-      const matchReg = req.studentRegNo.toLowerCase().includes(q);
-      const matchDest = req.destination.toLowerCase().includes(q);
-      const matchId = req.outpassId.toLowerCase().includes(q);
+      const matchName = (req.studentName || '').toLowerCase().includes(q);
+      const matchReg = (req.studentRegNo || '').toLowerCase().includes(q);
+      const matchDest = (req.destination || '').toLowerCase().includes(q);
+      const matchId = (req.outpassId || '').toLowerCase().includes(q);
       if (!matchName && !matchReg && !matchDest && !matchId) return false;
     }
     if (activeTab === 'PENDING') {
@@ -119,9 +126,7 @@ export const RCDashboard: React.FC<RCDashboardProps> = ({
     return true;
   });
 
-  const blockScopedRequests = selectedBlock === 'ALL'
-    ? requests
-    : requests.filter(r => r.hostelBlock?.toLowerCase() === selectedBlock.toLowerCase());
+  const blockScopedRequests = requests.filter(r => matchesSelectedBlock(r.hostelBlock));
 
   const pendingCount = blockScopedRequests.filter(r => r.status === 'PENDING_RC').length;
   const approvedCount = blockScopedRequests.filter(r => ['APPROVED', 'OUT_OF_CAMPUS', 'RETURNED_TO_CAMPUS'].includes(r.status)).length;

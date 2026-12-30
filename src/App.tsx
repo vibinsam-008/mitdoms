@@ -78,28 +78,53 @@ export default function App() {
 
   useEffect(() => {
     ensureCleanEmptyDatabase();
-    testConnection();
+    testConnection().catch(() => {});
+  }, []);
 
-    const unsubOutpasses = subscribeToOutpasses(data => {
-      setRequests(data);
-    });
-    const unsubMess = subscribeToAllMessDatabases(entries => {
-      setMessEntries(entries);
-    });
-    const unsubLogs = subscribeToStudentLogs(logs => {
-      setStudentLogs(logs);
-    });
-    const unsubStudents = subscribeToRegisteredStudents(students => {
-      setRegisteredStudents(students);
-    });
+  useEffect(() => {
+    if (!currentUser) {
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+    const role = currentUser.role;
+
+    if (role === 'STUDENT' || role === 'RC' || role === 'GATEKEEPER' || role === 'EW') {
+      unsubs.push(
+        subscribeToOutpasses(data => {
+          setRequests(data);
+        })
+      );
+    }
+
+    if (role === 'RC' || role === 'MESS_STAFF' || role === 'EW') {
+      unsubs.push(
+        subscribeToAllMessDatabases(entries => {
+          setMessEntries(entries);
+        })
+      );
+    }
+
+    if (role === 'GATEKEEPER') {
+      unsubs.push(
+        subscribeToStudentLogs(logs => {
+          setStudentLogs(logs);
+        })
+      );
+    }
+
+    if (role === 'EW') {
+      unsubs.push(
+        subscribeToRegisteredStudents(students => {
+          setRegisteredStudents(students);
+        })
+      );
+    }
 
     return () => {
-      unsubOutpasses();
-      unsubMess();
-      unsubLogs();
-      unsubStudents();
+      unsubs.forEach(unsub => unsub());
     };
-  }, []);
+  }, [currentUser?.id, currentUser?.role]);
 
   useEffect(() => {
     if (currentUser) {

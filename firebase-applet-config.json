@@ -3,8 +3,10 @@
   "appId": "1:989231348570:web:eade61efe95c579f181163",
   "apiKey": "AIzaSyA1VStOeTBtPakMH-h3PyGTfJF6Bc9zHBE",
   "authDomain": "mit-hostel-outpass-6c2d6.firebaseapp.com",
-  "firestoreDatabaseId": "(default)",
+  "firestoreDatabaseId": "ai-studio-mitdigitaloutpas-719bc144-bf6f-4fb5-bda3-621b3d5b4d0c",
   "storageBucket": "mit-hostel-outpass-6c2d6.firebasestorage.app",
   "messagingSenderId": "989231348570",
-  "measurementId": "G-GKBQH4NS73"
+  "measurementId": "G-GKBQH4NS73",
+  "oAuthClientId": "989231348570-j31420kjl2n6bpqql5o41320et1hf0gm.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

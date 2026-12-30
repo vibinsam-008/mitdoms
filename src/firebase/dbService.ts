@@ -64,6 +64,11 @@ const LOCAL_AUDIT_KEY = 'mit_doms_audit_v7';
 const LOCAL_HOLIDAY_PERIODS_KEY = 'mit_doms_holiday_periods_v7';
 const LOCAL_HOLIDAY_DECLARATIONS_KEY = 'mit_doms_holiday_declarations_v7';
 
+type SyncEventType = 'OUTPASS' | 'MESS' | 'LOG' | 'USER' | 'RESET';
+
+// In-process listener registry (BroadcastChannel does NOT deliver messages to the sending tab)
+const localSyncListeners = new Set<(type: SyncEventType) => void>();
+
 // BroadcastChannel for sub-millisecond cross-tab sync
 let syncChannel: BroadcastChannel | null = null;
 if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
@@ -74,17 +79,79 @@ if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
   }
 }
 
-function broadcastSync(type: 'OUTPASS' | 'MESS' | 'LOG' | 'USER' | 'RESET') {
+function broadcastSync(type: SyncEventType) {
+  // 1. Notify listeners in the SAME tab synchronously
+  localSyncListeners.forEach(listener => {
+    try {
+      listener(type);
+    } catch {
+      // Ignore individual listener error
+    }
+  });
+  // 2. Notify OTHER tabs via BroadcastChannel
   try {
     syncChannel?.postMessage({ type, ts: Date.now() });
   } catch {
     // Ignore channel errors
   }
+  // 3. Fallback cross-tab notification via localStorage event
   try {
     localStorage.setItem('mit_doms_last_sync', `${type}_${Date.now()}`);
   } catch {
     // Ignore storage errors
   }
+}
+
+function onSyncEvent(
+  types: SyncEventType[],
+  handler: (type: SyncEventType) => void
+): () => void {
+  const typeSet = new Set<SyncEventType>(types);
+
+  const localHandler = (type: SyncEventType) => {
+    if (typeSet.has(type)) handler(type);
+  };
+  localSyncListeners.add(localHandler);
+
+  const channelHandler = (ev: MessageEvent) => {
+    const t = ev.data?.type as SyncEventType | undefined;
+    if (t && typeSet.has(t)) handler(t);
+  };
+  syncChannel?.addEventListener('message', channelHandler);
+
+  const storageHandler = (ev: StorageEvent) => {
+    if (ev.key === 'mit_doms_last_sync' && ev.newValue) {
+      const prefix = ev.newValue.split('_')[0] as SyncEventType;
+      if (typeSet.has(prefix)) handler(prefix);
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', storageHandler);
+  }
+
+  return () => {
+    localSyncListeners.delete(localHandler);
+    syncChannel?.removeEventListener('message', channelHandler);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', storageHandler);
+    }
+  };
+}
+
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map(item => stripUndefined(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    Object.entries(value as Record<string, unknown>).forEach(([k, v]) => {
+      if (v !== undefined) {
+        result[k] = stripUndefined(v);
+      }
+    });
+    return result as T;
+  }
+  return value;
 }
 
 /**
@@ -279,14 +346,42 @@ export async function getAllRegisteredStudents(): Promise<UserProfile[]> {
 export function subscribeToRegisteredStudents(
   callback: (students: UserProfile[]) => void
 ): () => void {
-  const local = getLocalUsers().filter(u => u.role === 'STUDENT');
-  callback(local);
+  let hasSnapshot = false;
+  let lastSnapshot: UserProfile[] = [];
 
+  const emitLocal = () => {
+    callback(getLocalUsers().filter(u => u.role === 'STUDENT'));
+  };
+
+  emitLocal();
+
+  const unsubSync = onSyncEvent(['USER', 'RESET'], type => {
+    if (type === 'RESET') {
+      hasSnapshot = false;
+      lastSnapshot = [];
+      callback([]);
+      return;
+    }
+    if (hasSnapshot) {
+      const dedup = new Map<string, UserProfile>();
+      lastSnapshot.forEach(s => dedup.set(normalizeId(s.uniqueId), s));
+      getLocalUsers()
+        .filter(u => u.role === 'STUDENT')
+        .forEach(s => dedup.set(normalizeId(s.uniqueId), s));
+      callback(Array.from(dedup.values()));
+    } else {
+      emitLocal();
+    }
+  });
+
+  let unsubSnap: (() => void) | null = null;
   try {
-    return onSnapshot(
+    unsubSnap = onSnapshot(
       query(collection(db, 'students'), limit(500)),
       snap => {
+        hasSnapshot = true;
         const list = snap.docs.map(d => d.data() as UserProfile);
+        lastSnapshot = list;
         list.forEach(saveLocalUser);
         callback(list);
       },
@@ -296,8 +391,12 @@ export function subscribeToRegisteredStudents(
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, 'students');
-    return () => {};
   }
+
+  return () => {
+    unsubSync();
+    unsubSnap?.();
+  };
 }
 
 export async function checkIfUniqueIdExists(
@@ -543,9 +642,7 @@ export async function createOutpass(
     updatedAt: now
   };
 
-  const cleanPayload = Object.fromEntries(
-    Object.entries(request).filter(([, v]) => v !== undefined)
-  ) as OutpassRequest;
+  const cleanPayload = stripUndefined(request);
 
   // 1. Write exclusively to `hostel_<block_name>/<domsId>`
   try {
@@ -662,16 +759,39 @@ export function subscribeToOutpasses(
   callback: (requests: OutpassRequest[], isNewArrival?: boolean) => void
 ): () => void {
   const perBlock = new Map<string, OutpassRequest[]>();
+  const loadedBlocks = new Set<string>();
   const knownIds = new Set<string>();
 
-  const emitMerged = (detectNew = false) => {
+  const emitMerged = (detectNew = false, overlayLocal = false) => {
     const dedup = new Map<string, OutpassRequest>();
+
+    // First, add authoritative Firestore snapshots per block
     perBlock.forEach(list => {
       list.forEach(item => {
         if (item && item.outpassId) {
           dedup.set(item.outpassId, item);
         }
       });
+    });
+
+    // Include cached local records for blocks that haven't received a Firestore snapshot yet,
+    // or overlay freshly written local updates immediately on same-tab / cross-tab sync events.
+    const localItems = getLocalOutpasses();
+    localItems.forEach(item => {
+      if (!item || !item.outpassId) return;
+      const dbName = item.blockDbName || getBlockDbName(item.hostelBlock);
+      const existing = dedup.get(item.outpassId);
+      if (!loadedBlocks.has(dbName)) {
+        if (!existing) dedup.set(item.outpassId, item);
+      } else if (overlayLocal) {
+        if (
+          !existing ||
+          new Date(item.updatedAt || item.createdAt).getTime() >=
+            new Date(existing.updatedAt || existing.createdAt).getTime()
+        ) {
+          dedup.set(item.outpassId, item);
+        }
+      }
     });
 
     const merged = Array.from(dedup.values()).sort(
@@ -694,6 +814,17 @@ export function subscribeToOutpasses(
   // Emit current local cache immediately (empty when reset!)
   callback(getLocalOutpasses(), false);
 
+  const unsubSync = onSyncEvent(['OUTPASS', 'RESET'], type => {
+    if (type === 'RESET') {
+      perBlock.clear();
+      loadedBlocks.clear();
+      knownIds.clear();
+      callback([], false);
+      return;
+    }
+    emitMerged(true, true);
+  });
+
   const unsubs: Array<() => void> = [];
   let initialSnapshotCount = 0;
 
@@ -707,8 +838,9 @@ export function subscribeToOutpasses(
             .map(d => d.data() as OutpassRequest)
             .filter(r => r && r.outpassId && r.studentRegNo);
           perBlock.set(dbName, list);
+          loadedBlocks.add(dbName);
           initialSnapshotCount++;
-          emitMerged(initialSnapshotCount > HOSTEL_BLOCKS.length);
+          emitMerged(initialSnapshotCount > HOSTEL_BLOCKS.length, false);
         },
         err => {
           handleFirestoreError(err, OperationType.GET, dbName);
@@ -721,6 +853,7 @@ export function subscribeToOutpasses(
   });
 
   return () => {
+    unsubSync();
     unsubs.forEach(u => u());
   };
 }
@@ -943,16 +1076,48 @@ export function subscribeToMessDatabase(
   callback: (entries: MessHeadcountEntry[]) => void
 ): () => void {
   const messDbName = getMessDbName(messName);
-  callback(getLocalMessEntries().filter(e => e.messDbName === messDbName));
+  let lastSnapshot: MessHeadcountEntry[] | null = null;
 
+  const emitLocal = () => {
+    callback(getLocalMessEntries().filter(e => e.messDbName === messDbName));
+  };
+  emitLocal();
+
+  const unsubSync = onSyncEvent(['MESS', 'RESET'], type => {
+    if (type === 'RESET') {
+      lastSnapshot = null;
+      callback([]);
+      return;
+    }
+    const local = getLocalMessEntries().filter(e => e.messDbName === messDbName);
+    if (lastSnapshot === null) {
+      callback(local);
+      return;
+    }
+    const dedup = new Map<string, MessHeadcountEntry>();
+    lastSnapshot.forEach(e => dedup.set(e.entryId, e));
+    local.forEach(e => {
+      const existing = dedup.get(e.entryId);
+      if (!existing || new Date(e.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+        dedup.set(e.entryId, e);
+      }
+    });
+    const merged = Array.from(dedup.values()).sort(
+      (a, b) => b.date.localeCompare(a.date) || a.studentName.localeCompare(b.studentName)
+    );
+    callback(merged);
+  });
+
+  let unsubSnap: (() => void) | null = null;
   try {
-    return onSnapshot(
+    unsubSnap = onSnapshot(
       query(collection(db, messDbName), limit(500)),
       snap => {
         const list = snap.docs
           .map(d => d.data() as MessHeadcountEntry)
           .filter(e => e && e.date && e.studentRegNo);
         list.sort((a, b) => b.date.localeCompare(a.date) || a.studentName.localeCompare(b.studentName));
+        lastSnapshot = list;
         list.forEach(saveLocalMessEntry);
         callback(list);
       },
@@ -962,18 +1127,36 @@ export function subscribeToMessDatabase(
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, messDbName);
-    return () => {};
   }
+
+  return () => {
+    unsubSync();
+    unsubSnap?.();
+  };
 }
 
 export function subscribeToAllMessDatabases(
   callback: (entries: MessHeadcountEntry[]) => void
 ): () => void {
   const perMess = new Map<string, MessHeadcountEntry[]>();
-  const emit = () => {
+  const loadedMesses = new Set<string>();
+
+  const emit = (overlayLocal = false) => {
     const dedup = new Map<string, MessHeadcountEntry>();
     perMess.forEach(list => {
       list.forEach(item => dedup.set(`${item.messDbName}:${item.entryId}`, item));
+    });
+    getLocalMessEntries().forEach(item => {
+      if (!item || !item.messDbName || !item.entryId) return;
+      const key = `${item.messDbName}:${item.entryId}`;
+      const existing = dedup.get(key);
+      if (!loadedMesses.has(item.messDbName)) {
+        if (!existing) dedup.set(key, item);
+      } else if (overlayLocal) {
+        if (!existing || new Date(item.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+          dedup.set(key, item);
+        }
+      }
     });
     const merged = Array.from(dedup.values()).sort(
       (a, b) => b.date.localeCompare(a.date) || a.studentName.localeCompare(b.studentName)
@@ -983,6 +1166,16 @@ export function subscribeToAllMessDatabases(
   };
 
   callback(getLocalMessEntries());
+
+  const unsubSync = onSyncEvent(['MESS', 'RESET'], type => {
+    if (type === 'RESET') {
+      perMess.clear();
+      loadedMesses.clear();
+      callback([]);
+      return;
+    }
+    emit(true);
+  });
 
   const unsubs: Array<() => void> = [];
   HOSTEL_MESSES.forEach(mess => {
@@ -995,7 +1188,8 @@ export function subscribeToAllMessDatabases(
             .map(d => d.data() as MessHeadcountEntry)
             .filter(e => e && e.date && e.studentRegNo);
           perMess.set(dbName, list);
-          emit();
+          loadedMesses.add(dbName);
+          emit(false);
         },
         err => {
           handleFirestoreError(err, OperationType.GET, dbName);
@@ -1007,7 +1201,10 @@ export function subscribeToAllMessDatabases(
     }
   });
 
-  return () => unsubs.forEach(u => u());
+  return () => {
+    unsubSync();
+    unsubs.forEach(u => u());
+  };
 }
 
 // =========================================================================
@@ -1332,16 +1529,44 @@ export async function gateLogReturn(
 export function subscribeToStudentLogs(
   callback: (logs: StudentLogEntry[]) => void
 ): () => void {
+  let lastSnapshot: StudentLogEntry[] | null = null;
   callback(getLocalStudentLogs());
 
+  const unsubSync = onSyncEvent(['LOG', 'RESET'], type => {
+    if (type === 'RESET') {
+      lastSnapshot = null;
+      callback([]);
+      return;
+    }
+    const local = getLocalStudentLogs();
+    if (lastSnapshot === null) {
+      callback(local);
+      return;
+    }
+    const dedup = new Map<string, StudentLogEntry>();
+    lastSnapshot.forEach(l => dedup.set(l.domsId, l));
+    local.forEach(l => {
+      const existing = dedup.get(l.domsId);
+      if (!existing || new Date(l.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+        dedup.set(l.domsId, l);
+      }
+    });
+    const merged = Array.from(dedup.values()).sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+    callback(merged);
+  });
+
+  let unsubSnap: (() => void) | null = null;
   try {
-    return onSnapshot(
+    unsubSnap = onSnapshot(
       query(collection(db, STUDENT_LOG_DB_NAME), limit(400)),
       snap => {
         const list = snap.docs
           .map(d => d.data() as StudentLogEntry)
           .filter(l => l && l.domsId);
         list.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+        lastSnapshot = list;
         writeLocalArray(LOCAL_STUDENT_LOGS_KEY, list);
         callback(list);
       },
@@ -1351,8 +1576,12 @@ export function subscribeToStudentLogs(
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, STUDENT_LOG_DB_NAME);
-    return () => {};
   }
+
+  return () => {
+    unsubSync();
+    unsubSnap?.();
+  };
 }
 
 // =========================================================================
